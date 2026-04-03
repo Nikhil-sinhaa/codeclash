@@ -49,15 +49,15 @@ const STATE_CONFIG: Record<SubmitState, { label: string | ((props: SubmitButtonP
     className: 'submit-cooldown',
   },
   all_passed: {
-    label: 'Improve score ↑',
+    label: '✓ Solved!',
     className: 'submit-all-passed',
   },
   partial: {
-    label: 'Submit again ↻',
+    label: 'Improve score ↑',
     className: 'submit-partial',
   },
   failed: {
-    label: 'Try again ↻',
+    label: 'Try again ↺',
     className: 'submit-failed',
   },
 };

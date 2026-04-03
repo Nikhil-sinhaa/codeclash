@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { io } from 'socket.io-client'
+import toast from 'react-hot-toast'
 
 const SERVER_URL = 'http://localhost:3001'
 
@@ -7,7 +8,7 @@ export const useSocketStore = create((set, get) => ({
   socket: null,
   connected: false,
   authenticated: false,
-  
+
   // Queue state
   inQueue: false,
   queuePosition: null,
@@ -22,6 +23,8 @@ export const useSocketStore = create((set, get) => ({
   battleResult: null, // { winnerId, winnerName, winnerEloChange, loserEloChange, newAchievements }
   submitResult: null,
   spellEffects: [], // active spell effects on me
+  opponentEvent: null, // { type: 'submitted' | 'damage', message: string, damage?: number }
+  myUserId: null, // set on authenticated
 
   connect: (token) => {
     const existing = get().socket
@@ -34,8 +37,8 @@ export const useSocketStore = create((set, get) => ({
       socket.emit('authenticate', { token })
     })
 
-    socket.on('authenticated', () => {
-      set({ authenticated: true })
+    socket.on('authenticated', (data) => {
+      set({ authenticated: true, myUserId: data.userId })
     })
 
     socket.on('auth:error', () => {
@@ -82,10 +85,110 @@ export const useSocketStore = create((set, get) => ({
     })
     socket.on('battle:no_damage', (data) => set({ lastDamageEvent: { ...data, damage: 0 } }))
 
-    // Submit result
-    socket.on('submit:result', (data) => set({ submitResult: data }))
-    socket.on('submit:error', (msg) => set({ submitResult: { error: msg } }))
-    socket.on('submit:judging', () => set({ submitResult: { judging: true } }))
+    // ── Submit events (all 13 cases) ──────────────────────────────────────────
+
+    // Ack received (ux: stop spinner after this)
+    socket.on('submit:received', () => {
+      set((s) => ({ submitResult: { ...s.submitResult, received: true } }))
+    })
+
+    // Judging in progress (Cases 1–9: live per-test progress)
+    socket.on('submit:judging', (data) => {
+      set({ submitResult: { judging: true, currentTest: data.currentTest, totalTests: data.totalTests } })
+    })
+
+    // ── Opponent activity indicators ────────────────────────────────────────────
+    socket.on('opponent:submitted', () => {
+      set({ opponentEvent: { type: 'submitted', message: 'Opponent submitting...', timestamp: Date.now() } })
+      // Clear after 3 seconds
+      setTimeout(() => {
+        set((s) => s.opponentEvent?.type === 'submitted' ? { opponentEvent: null } : s)
+      }, 3000)
+    })
+
+    // Final verdict (Cases 1–9) — handles both mine and opponent submissions
+    socket.on('submit:result', (data) => {
+      const myUserId = get().myUserId
+      const isMine = data.attackerId === myUserId
+
+      // Update HP for both players
+      const isPlayer1 = get().battle?.isPlayer1
+      let newHp = { ...get().hp }
+      if (isMine) {
+        // My submission: opponent's HP changed
+        newHp = { ...newHp, opponent: data.newOpponentHP }
+      } else {
+        // Opponent submission: my HP changed (I'm the opponent from their view)
+        newHp = { ...newHp, my: data.newOpponentHP }
+      }
+
+      set({
+        hp: newHp,
+        submitResult: { ...data, judging: false, isMine },
+        lastDamageEvent: data.damage > 0 ? {
+          attackerId: data.attackerId,
+          attackerName: data.attackerName,
+          damage: data.damage,
+          isMine,
+          isFirstSolve: data.isFirstSolve,
+        } : null,
+      })
+
+      // Show opponent event for opponent's submission
+      if (!isMine && data.damage > 0) {
+        set({
+          opponentEvent: {
+            type: 'damage',
+            message: `Opponent dealt ${data.damage} damage`,
+            damage: data.damage,
+            isFirstSolve: data.isFirstSolve,
+            timestamp: Date.now(),
+          }
+        })
+      }
+    })
+
+    // Error variants — normalise all into submitResult shape
+    socket.on('submit:error', (payload) => {
+      // payload may be a string (legacy) or { code, message }
+      const isObj = payload && typeof payload === 'object'
+      const code = isObj ? payload.code : 'INTERNAL'
+      const message = isObj ? payload.message : payload
+
+      // Case 10: Empty code — already caught client side, but handle server echo
+      if (code === 'EMPTY_CODE') {
+        toast.error('✏️ Write some code first!')
+        set({ submitResult: null })
+        return
+      }
+
+      // Case 11: Battle ended
+      if (code === 'BATTLE_ENDED') {
+        toast.error('⛔ Battle already ended — your submit was not counted.')
+        set({ submitResult: { error: message, code, judging: false } })
+        return
+      }
+
+      // Case 12: Forbidden pattern
+      if (code === 'FORBIDDEN_PATTERN') {
+        toast.error(`🚫 ${message}`, { duration: 5000 })
+        set({ submitResult: { error: message, code, judging: false } })
+        return
+      }
+
+      set({ submitResult: { error: message, code, judging: false } })
+    })
+
+    // Cooldown (Case 3/any — too-soon resubmit)
+    socket.on('submit:cooldown', (data) => {
+      set({ submitResult: { cooldown: true, retryIn: data.retryIn, judging: false } })
+    })
+
+    // Case 13: Judge timeout
+    socket.on('submit:judge_timeout', (data) => {
+      toast.error(`⚡ ${data.message || 'Execution service unavailable — submit not counted.'}`, { duration: 6000 })
+      set({ submitResult: { verdict: 'JUDGE_TIMEOUT', error: data.message, judging: false } })
+    })
 
     // Battle end
     socket.on('battle:end', (data) => {
@@ -138,10 +241,19 @@ export const useSocketStore = create((set, get) => ({
     }
   },
 
+  /**
+   * Submit code — includes Case 10 client-side empty guard.
+   */
   submitCode: (roomId, code, languageId) => {
+    // Case 10: Client-side empty guard — never send to server
+    if (!code || code.trim() === '') {
+      toast.error('✏️ Write some code first!')
+      return
+    }
+
     const { socket } = get()
     if (socket) {
-      set({ submitResult: { judging: true } })
+      set({ submitResult: { judging: true, currentTest: 0, totalTests: 0 } })
       socket.emit('battle:submit', { roomId, code, languageId })
     }
   },
@@ -166,6 +278,7 @@ export const useSocketStore = create((set, get) => ({
       battleResult: null,
       submitResult: null,
       spellEffects: [],
+      opponentEvent: null,
     })
   },
 

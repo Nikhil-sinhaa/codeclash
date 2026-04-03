@@ -2,6 +2,9 @@ import Redis from 'redis';
 import { PrismaClient, MatchStatus, SpellType } from '@prisma/client';
 import { Server as SocketIOServer, Socket } from 'socket.io';
 
+// Current season constant for leaderboard
+const CURRENT_SEASON = 1; // TODO: Make this dynamic based on season system
+
 export interface BattleState {
   player1Hp: number;
   player2Hp: number;
@@ -121,19 +124,45 @@ export class BattleService {
       // Start battle timer
       this.startBattleTimer(roomId, battle.timeLimit);
 
-      // Emit battle start to both players
+      // Get full problem details including test cases
+      const problem = await this.prisma.problem.findUnique({
+        where: { id: battle.problemId },
+        include: { testCases: true }
+      });
+
+      if (!problem) {
+        console.error(`Problem ${battle.problemId} not found for battle ${roomId}`);
+        this.io.to(roomId).emit('battle:error', { code: 'PUZZLE_NOT_FOUND' });
+        return;
+      }
+
+      // Parse test cases
+      const allTestCases = problem.testCases as any[] || [];
+      const visibleTestCases = allTestCases.filter(tc => !tc.isHidden).map(tc => ({
+        input: tc.input,
+        expectedOutput: tc.expectedOutput
+      }));
+      const hiddenCount = allTestCases.filter(tc => tc.isHidden).length;
+
+      // Emit battle start to both players with full puzzle data
       const battleData = {
+        roomId,
         puzzle: {
-          id: battle.problem.id,
-          title: battle.problem.title,
-          description: battle.problem.description,
-          difficulty: battle.problem.difficulty,
-          timeLimit: battle.timeLimit
+          id: problem.id,
+          title: problem.title,
+          description: problem.description,
+          difficulty: problem.difficulty.toLowerCase(),
+          testCases: visibleTestCases,
+          hiddenCount,
+          timeLimitSeconds: Math.floor(problem.timeLimitMs / 1000),
+          memoryLimitMb: problem.memoryLimitMb,
+          tags: problem.tags
         },
         opponent: {
           // Will be populated differently for each player
         },
-        timeLimit: battle.timeLimit
+        timeLimit: Math.floor(problem.timeLimitMs / 1000),
+        startedAt: Date.now()
       };
 
       // Send to player1
@@ -298,8 +327,14 @@ export class BattleService {
       const userId = (socket as any).userId;
 
       // End battle with opponent as winner
-      await this.endBattle(roomId, userId, 'forfeit');
-
+      const battle = await this.prisma.match.findUnique({
+        where: { id: roomId },
+        select: { player1Id: true, player2Id: true }
+      });
+      if (battle) {
+        const winnerId = battle.player1Id === userId ? battle.player2Id : battle.player1Id;
+        await this.endBattle(roomId, winnerId, 'forfeit');
+      }
     } catch (error) {
       console.error('Error handling forfeit:', error);
       socket.emit('error', { message: 'Failed to forfeit' });
@@ -336,8 +371,9 @@ export class BattleService {
       setTimeout(async () => {
         const battleState = await this.getBattleState(battle.id);
         if (battleState && battleState[`${playerField}Disconnected`]) {
-          // Player didn't reconnect, end battle
-          await this.endBattle(battle.id, userId, 'disconnection');
+          // Player didn't reconnect, end battle with opponent as winner
+          const winnerId = isPlayer1 ? battle.player2Id : battle.player1Id;
+          await this.endBattle(battle.id, winnerId, 'disconnect');
         }
       }, 30000);
 
@@ -425,7 +461,14 @@ export class BattleService {
 
         // Check if target is defeated
         if (targetNewHp <= 0) {
-          await this.endBattle(roomId, targetId, 'hp_depleted');
+          const battle = await this.prisma.match.findUnique({
+            where: { id: roomId },
+            select: { player1Id: true, player2Id: true }
+          });
+          if (battle) {
+            const winnerId = isPlayer1Target ? battle.player2Id : battle.player1Id;
+            await this.endBattle(roomId, winnerId, 'hp_depleted');
+          }
         }
         break;
 
@@ -467,7 +510,7 @@ export class BattleService {
         clearInterval(timer);
         this.battleTimers.delete(roomId);
         
-        // Determine winner by HP
+        // Determine winner by HP (higher HP wins on timeout)
         const battleState = await this.getBattleState(roomId);
         if (battleState) {
           const winner = battleState.player1Hp > battleState.player2Hp ? 'player1' : 'player2';
@@ -476,7 +519,7 @@ export class BattleService {
             (await this.prisma.match.findUnique({ where: { id: roomId }, select: { player2Id: true } }))?.player2Id;
           
           if (winnerId) {
-            await this.endBattle(roomId, winnerId, 'timeout');
+            await this.endBattle(roomId, winnerId, 'timer_expired');
           }
         }
       }
@@ -485,7 +528,7 @@ export class BattleService {
     this.battleTimers.set(roomId, timer);
   }
 
-  private async endBattle(roomId: string, loserId: string, reason: string): Promise<void> {
+  private async endBattle(roomId: string, winnerId: string, reason: 'hp_depleted' | 'timer_expired' | 'forfeit' | 'disconnect'): Promise<void> {
     try {
       // Clear timers
       const timer = this.battleTimers.get(roomId);
@@ -500,104 +543,168 @@ export class BattleService {
         this.countdownTimers.delete(roomId);
       }
 
-      // Get battle details
+      // Get battle from Redis first to prevent double-end
+      const battleKey = `battle:${roomId}`;
+      const battleStatus = await this.redis.hGet(battleKey, 'status');
+      if (battleStatus === 'ENDED') {
+        console.log(`Battle ${roomId} already ended, skipping`);
+        return;
+      }
+
+      // Mark battle as ended in Redis immediately (prevents race conditions)
+      await this.redis.hSet(battleKey, { status: 'ENDED' });
+
+      // Get battle details from database
       const battle = await this.prisma.match.findUnique({
         where: { id: roomId },
         include: {
-          player1: { select: { username: true, rank: true } },
-          player2: { select: { username: true, rank: true } },
-          battleDamage: true,
+          player1: { select: { id: true, username: true, rank: true, totalGames: true } },
+          player2: { select: { id: true, username: true, rank: true, totalGames: true } },
+          problem: { select: { id: true, title: true } },
           submissions: {
             orderBy: { createdAt: 'desc' },
-            take: 2
+            include: { user: { select: { id: true } } }
           }
         }
       });
 
-      if (!battle) return;
+      if (!battle) {
+        console.error(`Battle ${roomId} not found in database`);
+        return;
+      }
 
-      // Determine winner
-      const winnerId = battle.player1Id === loserId ? battle.player2Id : battle.player1Id;
-      const isPlayer1Winner = battle.player1Id === winnerId;
+      // Determine loser
+      const loserId = battle.player1Id === winnerId ? battle.player2Id : battle.player1Id;
+      const winner = battle.player1Id === winnerId ? battle.player1 : battle.player2;
+      const loser = battle.player1Id === winnerId ? battle.player2 : battle.player1;
 
-      // Calculate ELO changes
-      const eloChange = this.calculateEloChange(
-        isPlayer1Winner ? battle.player1.rank : battle.player2.rank,
-        isPlayer1Winner ? battle.player2.rank : battle.player1.rank,
-        true
-      );
+      // Calculate duration
+      const startTime = await this.redis.hGet(battleKey, 'startTime');
+      const duration = startTime ? Date.now() - parseInt(startTime) : 0;
 
-      // Update battle in database
-      await this.prisma.match.update({
-        where: { id: roomId },
-        data: {
-          status: 'COMPLETED',
-          winnerId,
-          endedAt: new Date(),
-          player1Hp: parseInt(await this.redis.hGet(`battle:${roomId}`, 'player1Hp') || '0'),
-          player2Hp: parseInt(await this.redis.hGet(`battle:${roomId}`, 'player2Hp') || '0')
-        }
-      });
+      // ELO calculation (chess.com standard)
+      const K = winner.totalGames < 30 ? 40 : 32; // New player gets higher K-factor
+      const expected = 1 / (1 + Math.pow(10, (loser.rank - winner.rank) / 400));
+      const eloGained = Math.round(K * (1 - expected));
+      const eloLost = Math.round(K * expected);
 
-      // Update user stats and ELO
-      await this.prisma.user.update({
-        where: { id: winnerId },
-        data: {
-          rank: { increment: eloChange.winner },
-          xp: { increment: 100 }
-        }
-      });
+      const winnerNewElo = winner.rank + eloGained;
+      const loserNewElo = loser.rank - eloLost;
 
-      await this.prisma.user.update({
-        where: { id: loserId },
-        data: {
-          rank: { increment: eloChange.loser }
-        }
-      });
+      // Get final HP values
+      const player1Hp = parseInt(await this.redis.hGet(battleKey, 'player1Hp') || '0');
+      const player2Hp = parseInt(await this.redis.hGet(battleKey, 'player2Hp') || '0');
+      const winnerHp = battle.player1Id === winnerId ? player1Hp : player2Hp;
+      const loserHp = battle.player1Id === winnerId ? player2Hp : player1Hp;
 
-      // Get damage log
-      const damageLog = battle.battleDamage.map(d => ({
-        source: d.sourceId,
-        target: d.targetId,
-        damage: d.damage,
-        type: d.damageType,
-        timestamp: d.occurredAt
-      }));
+      // Calculate battle stats
+      const winnerSubmissions = battle.submissions.filter(s => s.userId === winnerId).length;
+      const loserSubmissions = battle.submissions.filter(s => s.userId === loserId).length;
 
-      // Emit battle end to both players
-      const endData = {
-        winner: winnerId,
-        loser: loserId,
+      // Update database and Redis leaderboard in parallel
+      await Promise.all([
+        // Update winner stats
+        this.prisma.user.update({
+          where: { id: winnerId },
+          data: {
+            rank: winnerNewElo,
+            wins: { increment: 1 },
+            totalGames: { increment: 1 },
+            xp: { increment: 100 }
+          }
+        }),
+        // Update loser stats
+        this.prisma.user.update({
+          where: { id: loserId },
+          data: {
+            rank: loserNewElo,
+            losses: { increment: 1 },
+            totalGames: { increment: 1 }
+          }
+        }),
+        // Update season leaderboard in Redis
+        this.redis.zAdd(`leaderboard:season:${CURRENT_SEASON}`, { score: winnerNewElo, value: winnerId }),
+        this.redis.zAdd(`leaderboard:season:${CURRENT_SEASON}`, { score: loserNewElo, value: loserId }),
+        // Update all-time leaderboard in Redis
+        this.redis.zAdd('leaderboard:alltime', { score: winnerNewElo, value: winnerId }),
+        this.redis.zAdd('leaderboard:alltime', { score: loserNewElo, value: loserId }),
+        // Create battle record
+        this.prisma.battleRecord.create({
+          data: {
+            winnerId,
+            loserId,
+            roomId,
+            reason,
+            eloGained,
+            eloLost,
+            duration,
+            problemId: battle.problemId,
+            winnerHp,
+            loserHp
+          }
+        }),
+        // Update match status
+        this.prisma.match.update({
+          where: { id: roomId },
+          data: {
+            status: 'COMPLETED',
+            winnerId,
+            endedAt: new Date(),
+            player1Hp,
+            player2Hp
+          }
+        })
+      ]);
+
+      // Emit battle:end to room with full battle data
+      this.io.to(roomId).emit('battle:end', {
+        winnerId,
+        loserId,
         reason,
-        damageLog,
-        eloChange,
-        rewards: {
-          winner: { xp: 100, elo: eloChange.winner },
-          loser: { elo: eloChange.loser }
-        }
-      };
-
-      this.io.to(roomId).emit('battle:end', endData);
+        eloGained,
+        eloLost,
+        duration,
+        winnerNewElo,
+        loserNewElo,
+        winnerUsername: winner.username,
+        loserUsername: loser.username,
+        stats: {
+          winner: {
+            submissions: winnerSubmissions,
+            finalHp: winnerHp
+          },
+          loser: {
+            submissions: loserSubmissions,
+            finalHp: loserHp
+          }
+        },
+        problemTitle: battle.problem.title
+      });
 
       // Clean up Redis data
       await this.redis.del(`battle:${roomId}`);
 
-      console.log(`Battle ${roomId} ended. Winner: ${winnerId}, Reason: ${reason}`);
+      console.log(`Battle ${roomId} ended. Winner: ${winner.username} (${winnerNewElo} ELO), Loser: ${loser.username} (${loserNewElo} ELO), Reason: ${reason}`);
 
     } catch (error) {
       console.error('Error ending battle:', error);
     }
   }
 
-  private calculateEloChange(winnerElo: number, loserElo: number, winnerActual: boolean): { winner: number; loser: number } {
-    const K = 32;
-    const expectedScore = 1 / (1 + Math.pow(10, (loserElo - winnerElo) / 400));
-    const eloChange = Math.round(K * (winnerActual ? 1 : 0) - K * expectedScore);
+  private calculateEloChange(winnerElo: number, loserElo: number, winnerTotalGames: number, loserTotalGames: number): { eloGained: number; eloLost: number } {
+    // K-factor: 40 for new players (< 30 games), 32 for established players
+    const winnerK = winnerTotalGames < 30 ? 40 : 32;
+    const loserK = loserTotalGames < 30 ? 40 : 32;
     
-    return {
-      winner: Math.abs(eloChange),
-      loser: -Math.abs(eloChange)
-    };
+    // Expected scores
+    const winnerExpected = 1 / (1 + Math.pow(10, (loserElo - winnerElo) / 400));
+    const loserExpected = 1 / (1 + Math.pow(10, (winnerElo - loserElo) / 400));
+    
+    // ELO changes (winner gets 1 point for win, loser gets 0)
+    const eloGained = Math.round(winnerK * (1 - winnerExpected));
+    const eloLost = Math.round(loserK * (0 - loserExpected));
+    
+    return { eloGained, eloLost };
   }
 
   private async updateBattleStatus(roomId: string, status: MatchStatus): Promise<void> {

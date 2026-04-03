@@ -13,8 +13,11 @@ model User {
   email        String   @unique
   passwordHash String   @map("password_hash")
   xp           Int      @default(0)
-  rank         Int      @default(1000)
+  rank         Int      @default(1000) // ELO rating
   tokens       Int      @default(100) // spell currency
+  wins         Int      @default(0)
+  losses       Int      @default(0)
+  totalGames   Int      @default(0) @map("total_games")
   createdAt    DateTime @default(now()) @map("created_at")
   updatedAt    DateTime @updatedAt @map("updated_at")
 
@@ -24,6 +27,7 @@ model User {
   submissions   Submission[]
   spells        Spell[]
   winnerMatches Match[]  @relation("Winner")
+  battleRecords BattleRecord[]
 
   @@map("users")
 }
@@ -136,6 +140,26 @@ model PuzzleBenchmark {
 
   @@unique([puzzleId, language])
   @@map("puzzle_benchmarks")
+}
+
+model BattleRecord {
+  id          String   @id @default(cuid())
+  winnerId    String   @map("winner_id")
+  loserId     String   @map("loser_id")
+  roomId      String   @map("room_id")
+  reason      String   // "hp_depleted", "timer_expired", "forfeit", "disconnect"
+  eloGained   Int      @map("elo_gained")
+  eloLost     Int      @map("elo_lost")
+  duration    Int      // in milliseconds
+  problemId   String   @map("problem_id")
+  winnerHp    Int      @default(0) @map("winner_hp")
+  loserHp     Int      @default(0) @map("loser_hp")
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  // Relations
+  winner User @relation(fields: [winnerId], references: [id])
+
+  @@map("battle_records")
 }
 
 enum Difficulty {

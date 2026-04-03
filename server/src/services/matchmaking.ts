@@ -313,19 +313,47 @@ export class MatchmakingService {
     }));
   }
 
-  /** Select problem based on average ELO */
+  /** Select problem based on average ELO — uses eloRangeMin/eloRangeMax fields */
   private async selectProblemForElo(avgElo: number): Promise<any | null> {
-    let difficulty = 'easy';
-    if (avgElo >= 1400) difficulty = 'hard';
-    else if (avgElo >= 1200) difficulty = 'medium';
+    const { prisma } = await import('../lib/prisma');
 
     try {
-      const problems = await ProblemService.getProblemsByDifficulty(difficulty);
-      if (problems.length === 0) {
-        return ProblemService.getRandomProblem();
+      // Find puzzles where avgElo falls within [eloRangeMin, eloRangeMax]
+      const qualifying = await prisma.problem.findMany({
+        where: {
+          eloRangeMin: { lte: avgElo },
+          eloRangeMax: { gte: avgElo },
+        },
+        select: {
+          id: true, title: true, description: true,
+          difficulty: true, timeLimitMs: true, memoryLimitMb: true,
+          p50RuntimeMs: true, tags: true, examples: true, testCases: true,
+        },
+      });
+
+      if (qualifying.length > 0) {
+        // Random from qualifying puzzles
+        return qualifying[Math.floor(Math.random() * qualifying.length)];
       }
-      return problems[Math.floor(Math.random() * problems.length)];
-    } catch {
+
+      // Fallback: pick any puzzle if none match ELO range
+      const fallback = await prisma.problem.findMany({
+        select: {
+          id: true, title: true, description: true,
+          difficulty: true, timeLimitMs: true, memoryLimitMb: true,
+          p50RuntimeMs: true, tags: true, examples: true, testCases: true,
+        },
+        take: 1,
+      });
+
+      if (fallback.length === 0) {
+        throw new Error('NO_PUZZLES_IN_DB');
+      }
+
+      return fallback[0];
+    } catch (e) {
+      console.error('[Match] Error selecting puzzle:', e);
+      // Final fallback: any random problem via service
       return ProblemService.getRandomProblem();
     }
   }

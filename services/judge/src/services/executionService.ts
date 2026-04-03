@@ -9,7 +9,8 @@ import {
   ExecutionResult, 
   BattleDamageResult, 
   TestCase,
-  PuzzleBenchmark 
+  PuzzleBenchmark,
+  BatchTestResult
 } from '../types';
 
 export class ExecutionService {
@@ -75,12 +76,30 @@ export class ExecutionService {
       const elapsedSeconds = (Date.now() - startTime) / 1000;
       const timeLimitSeconds = puzzle.timeLimitMs / 1000;
 
-      // 3. Execute code against test cases
+      // 3. Execute code against test cases using batch API
       const executionStartTime = Date.now();
-      const testCaseResults = await this.judge0Client.submitBatch(code, language, testCases);
+      const { results: batchResults, hasCompileError, compileOutput } = await this.judge0Client.runJudge0Batch(code, language, testCases);
       const executionEndTime = Date.now();
 
-      // 4. Calculate execution results
+      // Handle compile error: refund cooldown + emit error
+      if (hasCompileError) {
+        await this.redis.del(`lock:submit:${roomId}:${userId}`);
+        throw new Error(`COMPILE_ERROR:${compileOutput}`);
+      }
+
+      // 4. Map batch results to test case results format
+      const testCaseResults = batchResults.map((r, i) => ({
+        input: testCases[i]?.input || '',
+        expectedOutput: testCases[i]?.expectedOutput || '',
+        actualOutput: r.stdout.trim(),
+        passed: r.passed,
+        runtime_ms: r.runtime,
+        memory_kb: r.memory,
+        statusCode: r.passed ? 3 : 4,
+        statusDescription: r.status,
+      }));
+
+      // 5. Calculate execution results
       const passed = testCaseResults.filter(result => result.passed).length;
       const total = testCaseResults.length;
       const avgRuntime = testCaseResults.reduce((sum, result) => sum + result.runtime_ms, 0) / total;
@@ -100,8 +119,11 @@ export class ExecutionService {
       // 5. Get puzzle benchmark for efficiency bonus
       const puzzleBenchmark = await this.getPuzzleBenchmark(puzzleId, language);
 
-      // 6. Check if this is first solve (all tests passed for first time in this battle)
-      const isFirstSolve = await this.checkFirstSolve(roomId, userId, passed === total);
+      // 6. Check if this is first solve (all tests passed for first time in this battle) - ATOMIC
+      const allPassed = passed === total;
+      const fsKey = `firstsolve:${roomId}`;
+      const fsClaimed = allPassed ? await this.redis.set(fsKey, userId, { NX: true, EX: 3600 }) : null;
+      const isFirstSolve = fsClaimed !== null;
 
       // 7. Get opponent HP
       const opponentHp = await this.getOpponentHp(roomId, userId);
@@ -114,7 +136,7 @@ export class ExecutionService {
         elapsedSeconds,
         timeLimitSeconds,
         opponentHp,
-        puzzleBenchmark,
+        puzzleBenchmark || undefined,
         isFirstSolve
       );
 
@@ -131,8 +153,8 @@ export class ExecutionService {
       // 10. Store submission in database
       await this.storeSubmission(request, executionResult, battleDamage.damage);
 
-      // 11. Update battle state in Redis
-      await this.updateBattleState(roomId, userId, battleDamage);
+      // 11. Update battle state in Redis - Apply damage and increment submission count
+      await this.updateBattleStateAtomic(roomId, userId, battleDamage);
 
       // 12. Emit battle damage event
       await this.emitBattleDamage(battleDamage);
@@ -172,27 +194,6 @@ export class ExecutionService {
     } catch (error) {
       console.error('Error getting puzzle benchmark:', error);
       return null;
-    }
-  }
-
-  private async checkFirstSolve(roomId: string, userId: string, allTestsPassed: boolean): Promise<boolean> {
-    if (!allTestsPassed) return false;
-
-    try {
-      // Check if anyone has already passed all tests in this battle
-      const firstSolveKey = `battle:${roomId}:first_solve`;
-      const existingFirstSolve = await this.redis.get(firstSolveKey);
-
-      if (existingFirstSolve) {
-        return false; // Someone already solved it first
-      }
-
-      // Mark this user as first solver
-      await this.redis.set(firstSolveKey, userId, { EX: 3600 }); // 1 hour expiry
-      return true;
-    } catch (error) {
-      console.error('Error checking first solve:', error);
-      return false;
     }
   }
 
@@ -238,30 +239,32 @@ export class ExecutionService {
     }
   }
 
-  private async updateBattleState(roomId: string, userId: string, battleDamage: BattleDamageResult): Promise<void> {
+  private async updateBattleStateAtomic(roomId: string, userId: string, battleDamage: BattleDamageResult): Promise<void> {
     try {
       const battleKey = `battle:${roomId}`;
-      
+
       // Get current battle state to determine which player to update
       const battleState = await this.getBattleState(roomId);
       const isPlayer1 = battleState.player1Id === userId;
-      
-      // Update opponent's HP
-      const opponentHpField = isPlayer1 ? 'player2Hp' : 'player1Hp';
-      await this.redis.hSet(battleKey, {
-        [opponentHpField]: battleDamage.opponentHp.toString()
-      });
 
-      // Update submission counts
+      // Apply damage to opponent's HP using atomic decrby
+      const opponentHpField = isPlayer1 ? 'player2Hp' : 'player1Hp';
+      const opponentSlot = isPlayer1 ? 'player2' : 'player1';
+      const newHp = await this.redis.decrBy(`battle:${roomId}:hp${opponentSlot}`, battleDamage.damage);
+
+      // Update opponent HP in battle hash
+      await this.redis.hSet(battleKey, { [opponentHpField]: newHp.toString() });
+
+      // Increment submission count atomically
       const submissionField = isPlayer1 ? 'player1Submissions' : 'player2Submissions';
-      await this.redis.hIncrBy(battleKey, submissionField, 1);
+      const subCnt = await this.redis.hIncrBy(battleKey, submissionField, 1);
 
       // Update lines changed (simple heuristic based on code length)
       const linesField = isPlayer1 ? 'player1LinesChanged' : 'player2LinesChanged';
       const linesChanged = battleDamage.executionResult.testCaseResults.length;
       await this.redis.hIncrBy(battleKey, linesField, linesChanged);
 
-      console.log(`Updated battle state for room ${roomId}: opponentHp=${battleDamage.opponentHp}`);
+      console.log(`Updated battle state for room ${roomId}: opponentHp=${newHp}, submissions=${subCnt}`);
 
     } catch (error) {
       console.error('Error updating battle state:', error);

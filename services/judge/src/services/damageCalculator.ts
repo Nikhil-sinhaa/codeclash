@@ -1,8 +1,49 @@
 import { ExecutionResult, DamageCalculation, BattleDamageResult, PuzzleBenchmark } from '../types';
 import { DAMAGE_CONFIG } from '../config/constants';
 
+export interface CalcDamageParams {
+  results: { passed: boolean; runtime: number }[];
+  submittedAt: number;
+  battle: { startedAt: number | string };
+  puzzle: { timeLimitSeconds: number; p50BenchmarkMs?: Record<string, number> };
+  language: string;
+  isFirstSolve: boolean;
+}
+
+export function calcDamage({ results, submittedAt, battle, puzzle, language, isFirstSolve }: CalcDamageParams) {
+  const passed = results.filter(r => r.passed).length;
+  const total = results.length;
+  const allPassed = passed === total;
+
+  const elapsed = submittedAt - Number(battle.startedAt);
+  const timeLimit = puzzle.timeLimitSeconds * 1000;
+  const speedMult = Math.max(0.5, 1 - elapsed / timeLimit);
+  const passRatio = passed / total || 0;
+
+  const base = Math.round(20 * passRatio * speedMult);
+
+  const avgRuntime = results.filter(r => r.passed).reduce((a, r) => a + r.runtime, 0) / (passed || 1);
+  const benchmark = puzzle.p50BenchmarkMs?.[language] ?? Infinity;
+  const effBonus = (allPassed && avgRuntime < benchmark) ? 10 : 0;
+  const allBonus = allPassed ? 15 : 0;
+  const firstBonus = isFirstSolve ? 25 : 0;
+  const chip = passed * 2;
+
+  const total_dmg = Math.min(70, base + effBonus + allBonus + firstBonus + chip);
+
+  return {
+    total: total_dmg,
+    base,
+    speed: speedMult,
+    efficiency: effBonus,
+    allPass: allBonus,
+    firstSolve: firstBonus,
+    chip
+  };
+}
+
 export class DamageCalculator {
-  
+
   calculateDamage(
     executionResult: ExecutionResult,
     elapsedSeconds: number,
@@ -11,47 +52,33 @@ export class DamageCalculator {
     isFirstSolve: boolean = false
   ): DamageCalculation {
     const { passed, total, runtime_ms } = executionResult;
-    const passedRatio = total > 0 ? passed / total : 0;
 
-    // Base damage calculation
-    const baseDamage = DAMAGE_CONFIG.BASE_DAMAGE * passedRatio;
+    const results = Array(total).fill(null).map((_, i) => ({
+      passed: i < passed,
+      runtime: runtime_ms
+    }));
 
-    // Speed multiplier (0.5x to 1x)
-    const speedMultiplier = Math.max(
-      DAMAGE_CONFIG.SPEED_MIN_MULTIPLIER,
-      1 - (elapsedSeconds / timeLimitSeconds)
-    );
-
-    // Efficiency bonus (if runtime is better than p50 benchmark)
-    let efficiencyBonus = 0;
-    if (puzzleBenchmark && runtime_ms < puzzleBenchmark.p50_runtime_ms) {
-      efficiencyBonus = DAMAGE_CONFIG.EFFICIENCY_BONUS;
-    }
-
-    // All test cases pass bonus
-    const allPassBonus = passed === total && total > 0 ? DAMAGE_CONFIG.ALL_PASS_BONUS : 0;
-
-    // First solve bonus
-    const firstSolveBonus = isFirstSolve ? DAMAGE_CONFIG.FIRST_SOLVE_BONUS : 0;
-
-    // Calculate total damage
-    const totalDamage = (baseDamage * speedMultiplier) + efficiencyBonus + allPassBonus + firstSolveBonus;
-
-    // Partial damage for each test case passed (even if overall solution fails)
-    const partialDamage = passed * DAMAGE_CONFIG.PARTIAL_DAMAGE_PER_TEST;
-
-    // Apply damage cap
-    const cappedDamage = Math.min(totalDamage, DAMAGE_CONFIG.MAX_DAMAGE);
+    const dmg = calcDamage({
+      results,
+      submittedAt: Date.now(),
+      battle: { startedAt: Date.now() - elapsedSeconds * 1000 },
+      puzzle: {
+        timeLimitSeconds,
+        p50BenchmarkMs: puzzleBenchmark ? { [puzzleBenchmark.language]: puzzleBenchmark.p50_runtime_ms } : undefined
+      },
+      language: puzzleBenchmark?.language || 'unknown',
+      isFirstSolve
+    });
 
     return {
-      baseDamage,
-      speedMultiplier,
-      efficiencyBonus,
-      allPassBonus,
-      firstSolveBonus,
-      totalDamage,
-      partialDamage,
-      cappedDamage,
+      baseDamage: dmg.base,
+      speedMultiplier: dmg.speed,
+      efficiencyBonus: dmg.efficiency,
+      allPassBonus: dmg.allPass,
+      firstSolveBonus: dmg.firstSolve,
+      partialDamage: dmg.chip,
+      totalDamage: dmg.total,
+      cappedDamage: dmg.total,
     };
   }
 

@@ -204,10 +204,40 @@ io.on('connection', (socket) => {
   });
 
   // ── Battle ──────────────────────────────────────────────────────────────────
-  socket.on('battle:submit', async (data: { code: string; languageId: number; roomId: string }) => {
-    const userId = (socket as any).userId;
-    if (!userId) { socket.emit('error', 'Not authenticated'); return; }
-    await battleService.handleSubmit(socket, { ...data, userId });
+  socket.on('battle:submit', async (data: { roomId: string; userId?: string; code: string; language?: string; languageId?: number; submittedAt?: number }) => {
+    const userId = (socket as any).userId || data.userId;
+    if (!userId) { socket.emit('submit:error', { code: 'NOT_AUTHENTICATED', message: 'Not authenticated' }); return; }
+
+    const { roomId, code, submittedAt } = data;
+    const language = data.language || (data.languageId ? String(data.languageId) : '63');
+
+    // Case 10: Empty code guard (server-side backup)
+    if (!code || code.trim() === '') {
+      socket.emit('submit:error', { code: 'EMPTY_CODE', message: 'Write some code first!' });
+      return;
+    }
+
+    // Step 1: Immediate ack — client knows server received it
+    socket.emit('submit:received', { ts: Date.now() });
+
+    // Notify opponent immediately (before judging)
+    socket.to(roomId).emit('opponent:submitted', { submittedAt: submittedAt || Date.now() });
+
+    // Steps 2–5 (validate battle state, slot, cooldown, security scan) are all
+    // handled authoritatively inside battleService.handleSubmit to avoid duplication.
+
+    // Outer 35s timeout to ensure socket never hangs (Case 13 backstop)
+    const submitTimeout = setTimeout(() => {
+      socket.emit('submit:judge_timeout', {
+        message: 'Execution service unavailable — your submit was not counted.',
+      });
+    }, 35_000);
+
+    try {
+      await battleService.handleSubmit(socket, { code, languageId: parseInt(language) || 63, roomId, userId });
+    } finally {
+      clearTimeout(submitTimeout);
+    }
   });
 
   socket.on('battle:forfeit', async (data: { roomId: string }) => {
@@ -403,6 +433,93 @@ function getEloTier(elo: number): string {
   if (elo >= 1400) return 'Gold';
   if (elo >= 1200) return 'Silver';
   return 'Bronze';
+}
+
+/** Security scan — forbidden patterns by language */
+function scanCode(code: string, language: string): string | null {
+  const langId = parseInt(language) || 63;
+  
+  // Python patterns
+  const pythonPatterns: Array<{ regex: RegExp; label: string }> = [
+    { regex: /\bimport\s+os\b/i, label: 'import os' },
+    { regex: /\bimport\s+subprocess\b/i, label: 'import subprocess' },
+    { regex: /\b__import__\s*\(/i, label: '__import__' },
+    { regex: /\bopen\s*\(/i, label: 'open()' },
+    { regex: /\bexec\s*\(/i, label: 'exec()' },
+    { regex: /\beval\s*\(/i, label: 'eval()' },
+    { regex: /\bsystem\s*\(/i, label: 'system()' },
+    { regex: /\bos\.system\b/i, label: 'os.system' },
+    { regex: /\bos\.popen\b/i, label: 'os.popen' },
+    { regex: /\bsubprocess\.call\b/i, label: 'subprocess.call' },
+    { regex: /\bsubprocess\.Popen\b/i, label: 'subprocess.Popen' },
+  ];
+  
+  // JavaScript/TypeScript patterns
+  const jsPatterns: Array<{ regex: RegExp; label: string }> = [
+    { regex: /\brequire\s*\(\s*['"]fs['"]\s*\)/i, label: 'require(fs)' },
+    { regex: /\brequire\s*\(\s*['"]child_process['"]\s*\)/i, label: 'require(child_process)' },
+    { regex: /\beval\s*\(/i, label: 'eval()' },
+    { regex: /\bFunction\s*\(/i, label: 'Function()' },
+    { regex: /\bprocess\.exit\b/i, label: 'process.exit' },
+    { regex: /\bprocess\.abort\b/i, label: 'process.abort' },
+    { regex: /\bchild_process\b/i, label: 'child_process' },
+    { regex: /\bfs\.\w+\s*\(/i, label: 'fs operation' },
+    { regex: /\bimport\s*\(\s*['"]fs['"]\s*\)/i, label: 'import(fs)' },
+    { regex: /\bdocument\.write\b/i, label: 'document.write' },
+    { regex: /\bwindow\.location\b/i, label: 'window.location' },
+  ];
+  
+  // Java patterns
+  const javaPatterns: Array<{ regex: RegExp; label: string }> = [
+    { regex: /\bRuntime\.getRuntime\(\)/i, label: 'Runtime.getRuntime()' },
+    { regex: /\bProcessBuilder\b/i, label: 'ProcessBuilder' },
+    { regex: /\bSystem\.exit\b/i, label: 'System.exit' },
+    { regex: /\.exec\s*\(/i, label: '.exec()' },
+    { regex: /\bFileWriter\b/i, label: 'FileWriter' },
+    { regex: /\bFileReader\b/i, label: 'FileReader' },
+  ];
+  
+  // C++ patterns
+  const cppPatterns: Array<{ regex: RegExp; label: string }> = [
+    { regex: /\bsystem\s*\(/i, label: 'system()' },
+    { regex: /\bpopen\s*\(/i, label: 'popen()' },
+    { regex: /\bexecl\s*\(/i, label: 'execl()' },
+    { regex: /\bexecv\s*\(/i, label: 'execv()' },
+    { regex: /\bfork\s*\(/i, label: 'fork()' },
+    { regex: /\bexit\s*\(/i, label: 'exit()' },
+    { regex: /\bfstream\b/i, label: 'fstream' },
+    { regex: /\bfopen\s*\(/i, label: 'fopen()' },
+  ];
+  
+  // Universal dangerous patterns (all languages)
+  const universalPatterns: Array<{ regex: RegExp; label: string }> = [
+    { regex: /\bdrop\s+table\b/i, label: 'SQL injection' },
+    { regex: /\bdelete\s+from\b/i, label: 'SQL injection' },
+    { regex: /<script\b/i, label: 'XSS attempt' },
+    { regex: /javascript:\s*\/\//i, label: 'XSS attempt' },
+  ];
+  
+  // Select patterns based on language
+  let patterns: Array<{ regex: RegExp; label: string }> = [...universalPatterns];
+  
+  // Language IDs: 63=JS, 71=Python, 62=Java, 54=C++, 74=TS, 68=PHP, 72=Ruby, 60=Go
+  if (langId === 71) {
+    patterns = [...patterns, ...pythonPatterns];
+  } else if (langId === 63 || langId === 74) {
+    patterns = [...patterns, ...jsPatterns];
+  } else if (langId === 62) {
+    patterns = [...patterns, ...javaPatterns];
+  } else if (langId === 54) {
+    patterns = [...patterns, ...cppPatterns];
+  } else {
+    // For unknown languages, include all patterns
+    patterns = [...patterns, ...pythonPatterns, ...jsPatterns, ...javaPatterns, ...cppPatterns];
+  }
+  
+  for (const { regex, label } of patterns) {
+    if (regex.test(code)) return label;
+  }
+  return null;
 }
 
 // ─── Grace Timeout Handler ─────────────────────────────────────────────────────

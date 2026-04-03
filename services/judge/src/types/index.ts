@@ -8,6 +8,20 @@ export interface TestCase {
   input: string;
   expectedOutput: string;
   description?: string;
+  isHidden?: boolean;
+}
+
+// Result from batch execution (matches the format expected by battle system)
+export interface BatchTestResult {
+  testIndex: number;
+  passed: boolean;
+  status: string;
+  runtime: number; // ms
+  memory: number; // KB
+  stdout: string;
+  stderr: string;
+  compileOutput: string;
+  isHidden?: boolean;
 }
 
 export interface ExecutionRequest {

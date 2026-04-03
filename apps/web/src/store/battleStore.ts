@@ -1,6 +1,33 @@
 import { create } from 'zustand'
 import { BattleStateData, BattleParticipant, DamageLog } from '@code-clash/shared-types'
 
+// Battle results types
+export interface BattleResultStats {
+  damageDealt: number
+  damageReceived: number
+  submissionCount: number
+  finalHp: number
+}
+
+export interface BattleResultData {
+  winnerId: string
+  loserId: string
+  reason: 'hp_depleted' | 'timer_expired' | 'forfeit' | 'disconnect'
+  eloGained: number
+  eloLost: number
+  duration: number
+  winnerNewElo: number
+  loserNewElo: number
+  winnerUsername: string
+  loserUsername: string
+  stats: {
+    winner: BattleResultStats
+    loser: BattleResultStats
+  }
+  damageLog: DamageLog[]
+  problemTitle: string
+}
+
 interface BattleState {
   // Battle metadata
   roomId: string | null
@@ -25,15 +52,24 @@ interface BattleState {
     linesChanged: number
     submissionCount: number
   }
+
+  // Battle results
+  battleResult: BattleResultData | null
+  showBattleResults: boolean
   
   // Actions
   setBattleState: (battleData: BattleStateData) => void
+  setPuzzle: (puzzle: any) => void
   updateHealth: (userId: string, newHp: number) => void
   addDamageLog: (log: DamageLog) => void
   updateOpponentProgress: (progress: { linesChanged: number; submissionCount: number }) => void
   setTimeRemaining: (time: number) => void
   resetBattle: () => void
   setCurrentUserId: (userId: string) => void
+  setBattleResult: (result: BattleResultData) => void
+  hideBattleResults: () => void
+  requestRematch: () => void
+  findNextMatch: () => void
 }
 
 export const useBattleStore = create<BattleState>((set, get) => ({
@@ -51,6 +87,8 @@ export const useBattleStore = create<BattleState>((set, get) => ({
     linesChanged: 0,
     submissionCount: 0
   },
+  battleResult: null,
+  showBattleResults: false,
 
   setBattleState: (battleData: BattleStateData) => {
     const { currentUserId } = get()
@@ -68,6 +106,10 @@ export const useBattleStore = create<BattleState>((set, get) => ({
       isMyTurn,
       damageLog: []
     })
+  },
+
+  setPuzzle: (puzzle: any) => {
+    set({ puzzle })
   },
 
   updateHealth: (userId: string, newHp: number) => {
@@ -108,11 +150,43 @@ export const useBattleStore = create<BattleState>((set, get) => ({
       opponentProgress: {
         linesChanged: 0,
         submissionCount: 0
-      }
+      },
+      battleResult: null,
+      showBattleResults: false
     })
   },
 
   setCurrentUserId: (userId: string) => {
     set({ currentUserId: userId })
+  },
+
+  setBattleResult: (result: BattleResultData) => {
+    set({
+      battleResult: result,
+      showBattleResults: true,
+      state: 'ENDED'
+    })
+  },
+
+  hideBattleResults: () => {
+    set({ showBattleResults: false })
+  },
+
+  requestRematch: () => {
+    // Emit rematch request event
+    const { roomId } = get()
+    if (roomId) {
+      // This will be handled by the socket service
+      console.log('Rematch requested for room:', roomId)
+    }
+  },
+
+  findNextMatch: () => {
+    // Clear battle state and return to queue
+    set({
+      showBattleResults: false,
+      battleResult: null
+    })
+    // Navigate to matchmaking is handled by the component
   }
 }))

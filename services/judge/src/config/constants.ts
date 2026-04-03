@@ -31,7 +31,7 @@ export const JUDGE0_CONFIG = {
 
 export const EXECUTION_LIMITS = {
   CPU_TIME_LIMIT: 2, // 2 seconds per test case (prevents infinite loops)
-  MEMORY_LIMIT: 256, // 256MB
+  MEMORY_LIMIT: 262144, // 256MB in KB (Judge0 uses KB)
   WALL_TIME_LIMIT: 6, // 6 seconds wall time (3x CPU time)
   MAX_OUTPUT_SIZE: 65536, // 64KB (reduced for security)
 };
@@ -58,6 +58,28 @@ export const JUDGE0_STATUS_CODES = {
   MEMORY_LIMIT_EXCEEDED: 8,
   INTERNAL_ERROR: 9,
   ACCEPTED: 3, // Same as SUCCESS
+};
+
+// Status ID to standardized status string mapping (for batch execution results)
+export const JUDGE0_STATUS_MAP: Record<number, string> = {
+  3: 'accepted',
+  4: 'wrong_answer',
+  5: 'runtime_error',
+  6: 'time_limit_exceeded',
+  7: 'compile_error',
+  8: 'memory_limit_exceeded',
+  9: 'internal_error',
+  10: 'memory_limit_exceeded', // MLE alternate
+  11: 'runtime_error', // Runtime error (SIGSEGV, etc.)
+  12: 'runtime_error', // Runtime error (SIGXFSZ)
+  13: 'runtime_error', // Runtime error (SIGFPE)
+  14: 'runtime_error', // Runtime error (SIGABRT)
+  15: 'runtime_error', // Runtime error (NZEC)
+  16: 'runtime_error', // Runtime error (other)
+  17: 'runtime_error', // Runtime error (SIGSYS)
+  18: 'runtime_error', // Runtime error (SIGXCPU)
+  19: 'runtime_error', // Runtime error (SIGBUS)
+  20: 'internal_error', // Internal Error
 };
 
 export function getLanguageId(language: string): number {

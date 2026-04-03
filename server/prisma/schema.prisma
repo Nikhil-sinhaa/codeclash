@@ -49,6 +49,8 @@ model Problem {
   title         String
   description   String
   difficulty    String   // 'easy' | 'medium' | 'hard'
+  eloRangeMin   Int      @default(0) @map("elo_range_min")   // min ELO for this puzzle
+  eloRangeMax   Int      @default(3000) @map("elo_range_max") // max ELO for this puzzle
   testCases     String   @default("[]") @map("test_cases")
   timeLimitMs   Int      @map("time_limit_ms")
   memoryLimitMb Int      @map("memory_limit_mb")

@@ -3,12 +3,13 @@ import { motion } from 'framer-motion'
 import { io, Socket } from 'socket.io-client'
 import { SupportedLanguage } from '@code-clash/shared-types'
 import { useAuthStore } from '../store/authStore'
-import { useBattleStore } from '../store/battleStore'
+import { useBattleStore, type BattleResultData } from '../store/battleStore'
 import HealthBar from '../components/HealthBar'
 import PuzzlePanel from '../components/PuzzlePanel'
 import CodeEditor from '../components/CodeEditor'
 import SpellBar from '../components/SpellBar'
 import OutputPanel from '../components/OutputPanel'
+import BattleResultsModal from '../components/BattleResultsModal'
 import toast from 'react-hot-toast'
 
 const ArenaPage: React.FC = () => {
@@ -20,15 +21,18 @@ const ArenaPage: React.FC = () => {
     player1,
     player2,
     puzzle,
-    damageLog,
     opponentProgress,
+    showBattleResults,
+    battleResult,
     setBattleState,
     updateHealth,
     addDamageLog,
     updateOpponentProgress,
     setTimeRemaining,
     resetBattle,
-    setCurrentUserId
+    setCurrentUserId,
+    setBattleResult,
+    hideBattleResults
   } = useBattleStore()
 
   const [socket, setSocket] = useState<Socket | null>(null)
@@ -39,6 +43,7 @@ const ArenaPage: React.FC = () => {
   const [testResults, setTestResults] = useState<any[]>([])
   const [lastDamage, setLastDamage] = useState(0)
   const [currentMana, setCurrentMana] = useState(100)
+  const [loadError, setLoadError] = useState<string | null>(null)
 
   // Initialize socket and user ID
   useEffect(() => {
@@ -63,6 +68,61 @@ const ArenaPage: React.FC = () => {
 
       newSocket.on('battle:start', (data) => {
         console.log('Battle starting:', data)
+        // Set puzzle data from battle:start event
+        if (data.puzzle) {
+          const { setPuzzle, setBattleState } = useBattleStore.getState()
+          setPuzzle(data.puzzle)
+          setBattleState({
+            room: { 
+              id: data.roomId, 
+              state: 'ACTIVE', 
+              currentRound: 1,
+              player1Id: data.player1?.id,
+              player2Id: data.player2?.id,
+              puzzleId: data.puzzle?.id,
+              timeLimit: data.timeLimit
+            },
+            player1: data.player1,
+            player2: data.player2,
+            timeRemaining: data.timeLimit,
+            puzzle: data.puzzle,
+            currentTurn: data.player1?.id
+          })
+        }
+        toast.success('Battle started! Good luck!')
+        setLoadError(null)
+      })
+
+      // Handle case where user refreshes during battle
+      newSocket.on('battle:rejoin', (data) => {
+        console.log('Battle rejoin:', data)
+        if (data.puzzle) {
+          const { setPuzzle, setBattleState, updateHealth } = useBattleStore.getState()
+          setPuzzle(data.puzzle)
+          setBattleState({
+            room: { 
+              id: data.roomId, 
+              state: data.status, 
+              currentRound: data.currentRound || 1,
+              player1Id: data.player1?.id,
+              player2Id: data.player2?.id,
+              puzzleId: data.puzzle?.id,
+              timeLimit: data.timeLimit || data.secondsLeft
+            },
+            player1: data.player1,
+            player2: data.player2,
+            timeRemaining: data.secondsLeft,
+            puzzle: data.puzzle,
+            currentTurn: data.player1?.id
+          })
+          // Restore HP values
+          if (data.myHP !== undefined) {
+            updateHealth(data.player1?.userId, data.player1?.hp)
+            updateHealth(data.player2?.userId, data.player2?.hp)
+          }
+        }
+        toast.success('Rejoined battle!')
+        setLoadError(null)
       })
 
       newSocket.on('battle:damage', (data) => {
@@ -105,14 +165,10 @@ const ArenaPage: React.FC = () => {
         }
       })
 
-      newSocket.on('battle:end', (data) => {
-        const { winner, loser, eloChange, rewards } = data
-        if (winner === user.id) {
-          toast.success(`Victory! +${rewards.winner.xp} XP, +${rewards.winner.tokens} tokens`)
-        } else {
-          toast.error(`Defeat. +${rewards.loser.xp} XP, +${rewards.loser.tokens} tokens`)
-        }
-        resetBattle()
+      newSocket.on('battle:end', (data: BattleResultData) => {
+        // Set battle result in store to show results modal
+        setBattleResult(data)
+        toast.success('Battle ended! Check your results.')
       })
 
       newSocket.on('error', (error) => {
@@ -128,10 +184,20 @@ const ArenaPage: React.FC = () => {
         }
       })
 
+      // If puzzle still null after 10s → show proper error
+      const timeout = setTimeout(() => {
+        const { puzzle } = useBattleStore.getState()
+        if (!puzzle && isAuthenticated) {
+          setLoadError('Failed to load battle — please go back and try again')
+        }
+      }, 10000)
+
       setSocket(newSocket)
 
       return () => {
         newSocket.close()
+        clearTimeout(timeout)
+        resetBattle()
       }
     }
   }, [isAuthenticated, user])
@@ -288,8 +354,45 @@ const ArenaPage: React.FC = () => {
     )
   }
 
+  // Show loading state while waiting for puzzle
+  if (loadError) {
+    return (
+      <div className="min-h-screen bg-dark-bg flex items-center justify-center">
+        <div className="text-center">
+          <div className="w-16 h-16 border-4 border-red-500 border-t-transparent rounded-full animate-spin mx-auto mb-4" />
+          <h2 className="text-2xl font-bold text-red-400 mb-2">Error</h2>
+          <p className="text-dark-muted mb-4">{loadError}</p>
+          <button onClick={() => { setLoadError(null); resetBattle() }} className="btn-primary">
+            Go Back
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  // If we have a roomId but no puzzle yet, show loading
+  if (roomId && !puzzle) {
+    return (
+      <div className="min-h-screen bg-dark-bg flex items-center justify-center">
+        <div className="text-center">
+          <div className="w-16 h-16 border-4 border-neon-green border-t-transparent rounded-full animate-spin mx-auto mb-4" />
+          <h2 className="text-2xl font-bold mb-2">Waiting for battle to start...</h2>
+          <p className="text-dark-muted">Loading puzzle data...</p>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="min-h-screen bg-dark-bg p-4">
+      {/* Battle Results Modal */}
+      <BattleResultsModal
+        isOpen={showBattleResults}
+        onClose={hideBattleResults}
+        result={battleResult}
+        currentUserId={user?.id || null}
+      />
+
       <div className="max-w-7xl mx-auto">
         {/* Header */}
         <div className="mb-6">
@@ -323,9 +426,10 @@ const ArenaPage: React.FC = () => {
 
         {/* Battle Arena */}
         {roomId && currentPlayer && opponentPlayer && puzzle ? (
-          <div className="space-y-4">
-            {/* Health Bars Header */}
-            <div className="grid grid-cols-3 gap-4 items-center">
+          <>
+            <div className="space-y-4">
+              {/* Health Bars Header */}
+              <div className="grid grid-cols-3 gap-4 items-center">
               <HealthBar
                 currentHp={currentPlayer.hp}
                 maxHp={currentPlayer.maxHp}
@@ -352,7 +456,10 @@ const ArenaPage: React.FC = () => {
             <div className="grid grid-cols-2 gap-4 h-[600px]">
               {/* Left Panel - Puzzle */}
               <PuzzlePanel
-                puzzle={puzzle}
+                puzzle={puzzle ? {
+                  ...puzzle,
+                  timeLimitMs: (puzzle.timeLimitSeconds || 300) * 1000
+                } : null}
                 timeRemaining={timeRemaining}
               />
 
@@ -395,7 +502,7 @@ const ArenaPage: React.FC = () => {
                 isSubmitting={isSubmitting}
               />
             </div>
-          </div>
+          </>
         ) : (
           /* Waiting State */
           <div className="flex items-center justify-center h-[600px]">

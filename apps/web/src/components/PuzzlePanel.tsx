@@ -21,8 +21,21 @@ interface PuzzlePanelProps {
 
 const PuzzlePanel: React.FC<PuzzlePanelProps> = ({ puzzle, timeRemaining }) => {
   const [activeTab, setActiveTab] = useState(0)
-  const visibleTestCases = puzzle.testCases.filter(tc => !tc.isHidden)
-  const hiddenTestCaseCount = puzzle.testCases.filter(tc => tc.isHidden).length
+  
+  // Handle missing puzzle data gracefully
+  if (!puzzle) {
+    return (
+      <div className="card-dark p-6 h-full flex flex-col items-center justify-center">
+        <div className="text-center">
+          <div className="w-12 h-12 border-4 border-neon-green border-t-transparent rounded-full animate-spin mx-auto mb-4" />
+          <p className="text-dark-muted">Loading problem...</p>
+        </div>
+      </div>
+    )
+  }
+  
+  const visibleTestCases = puzzle.testCases?.filter(tc => !tc.isHidden) || []
+  const hiddenTestCaseCount = puzzle.testCases?.filter(tc => tc.isHidden).length || 0
 
   const getDifficultyColor = () => {
     switch (puzzle.difficulty) {

@@ -1,6 +1,6 @@
 import { Server, Socket } from 'socket.io';
 import { RedisClientType } from 'redis';
-import { JudgeService } from './judgeService';
+import { JudgeService, Verdict } from './judgeService';
 import { UserService } from './userService';
 import { AchievementService } from './achievementService';
 
@@ -16,11 +16,15 @@ interface BattleState {
   sub2Count: number;
   matchId?: string;
   timeLimitSeconds?: number;
-  lastHeartbeat?: number; // Add heartbeat for crash recovery
+  lastHeartbeat?: number;
+  // Track total damage dealt per player for the 70-cap rule (Case 9)
+  totalDamage1?: number;
+  totalDamage2?: number;
 }
 
 const INITIAL_HP = 500;
-const ELO_K_FACTOR = 32;
+const MAX_DAMAGE_PER_PLAYER = 70; // Case 9: cap from same player across all submissions
+const JUDGE_TIMEOUT_MS = 30_000; // Case 13: 30s global judge timeout
 
 export class BattleService {
   private io: Server;
@@ -43,48 +47,31 @@ export class BattleService {
     try {
       const battleKeys = await this.redis.keys('battle:*');
       const now = Date.now();
-      const heartbeatTimeout = 2 * 60 * 1000; // 2 minutes
-      
+      const heartbeatTimeout = 2 * 60 * 1000;
+
       for (const key of battleKeys) {
         const battleState = await this.redis.get(key);
         if (battleState) {
           const battle = JSON.parse(battleState) as BattleState;
-          
-          // Check if battle is active and heartbeat is expired
-          if (battle.status === 'ACTIVE' && 
-              battle.lastHeartbeat && 
-              (now - battle.lastHeartbeat) > heartbeatTimeout) {
-            
+          if (
+            battle.status === 'ACTIVE' &&
+            battle.lastHeartbeat &&
+            now - battle.lastHeartbeat > heartbeatTimeout
+          ) {
             console.log(`[Recovery] Found orphaned battle: ${key.replace('battle:', '')}`);
-            
-            // Auto-forfeit the battle - both players lose due to server crash
             battle.hp1 = 0;
             battle.hp2 = 0;
             battle.status = 'ENDED';
-            
             await this.saveBattleState(key.replace('battle:', ''), battle);
-            
-            // Notify both players if they're online
+
             const socket1 = this.socketRegistry.get(battle.player1Id);
             const socket2 = this.socketRegistry.get(battle.player2Id);
-            
-            const notification = {
-              reason: 'server_crash',
-              message: 'Battle ended due to server restart'
-            };
-            
-            if (socket1) {
-              socket1.emit('battle:crash_recovery', notification);
-            }
-            if (socket2) {
-              socket2.emit('battle:crash_recovery', notification);
-            }
-            
-            console.log(`[Recovery] Auto-forfeited orphaned battle: ${key.replace('battle:', '')}`);
+            const notification = { reason: 'server_crash', message: 'Battle ended due to server restart' };
+            if (socket1) socket1.emit('battle:crash_recovery', notification);
+            if (socket2) socket2.emit('battle:crash_recovery', notification);
           }
         }
       }
-      
       console.log(`[Recovery] Checked ${battleKeys.length} battles for orphaned states`);
     } catch (error) {
       console.error('[Recovery] Error checking orphaned battles:', error);
@@ -108,34 +95,47 @@ export class BattleService {
     }
   }
 
-  /** Handle code submission — full submit flow (12 steps) */
+  // ════════════════════════════════════════════════════════════════════════════
+  //  HANDLE SUBMIT — All 13 Cases
+  // ════════════════════════════════════════════════════════════════════════════
   async handleSubmit(
     socket: Socket,
     data: { code: string; languageId?: number; language?: number; roomId: string; userId: string }
   ): Promise<void> {
     const { code, roomId, userId } = data;
-    // Support both field names from client
     const languageId: number = (data.languageId ?? data.language ?? 63) as number;
 
     try {
-      // ── Step 1: Ack immediately so client knows server received it ──
+      // ── Case 10: Empty editor guard (server-side backup) ──────────────────
+      if (!code || code.trim() === '') {
+        socket.emit('submit:error', { code: 'EMPTY_CODE', message: 'Write some code first!' });
+        return;
+      }
+
+      // ── Step 1: Ack immediately ───────────────────────────────────────────
       socket.emit('submit:received', { timestamp: Date.now() });
 
-      // ── Step 2: Validate room + player slot ──
+      // ── Step 2: Validate room + status ───────────────────────────────────
       const battleState = await this.getBattleState(roomId);
+
+      // ── Case 11: Submit after battle ends ─────────────────────────────────
+      if (battleState?.status === 'ENDED') {
+        socket.emit('submit:error', { code: 'BATTLE_ENDED', message: 'Battle has already ended.' });
+        return;
+      }
+
       if (!battleState || battleState.status !== 'ACTIVE') {
-        socket.emit('submit:error', 'Battle not active');
+        socket.emit('submit:error', { code: 'NOT_ACTIVE', message: 'Battle not active.' });
         return;
       }
       if (!this.isPlayerInBattle(userId, battleState)) {
-        socket.emit('submit:error', 'Not in this battle');
+        socket.emit('submit:error', { code: 'NOT_IN_BATTLE', message: 'Not in this battle.' });
         return;
       }
 
       const isPlayer1 = battleState.player1Id === userId;
-      const opponentSlot = isPlayer1 ? 2 : 1;
 
-      // ── Step 3: Cooldown check (Redis NX lock) ──
+      // ── Step 3: Cooldown check (Redis NX lock) ────────────────────────────
       const lockKey = `lock:submit:${roomId}:${userId}`;
       const lock = await this.redis.set(lockKey, '1', { NX: true, EX: 8 });
       if (!lock) {
@@ -144,63 +144,127 @@ export class BattleService {
         return;
       }
 
-      // ── Step 4: Security scan ──
+      // ── Step 4: Security scan ─────────────────────────────────────────────
+      // ── Case 12: Forbidden pattern ────────────────────────────────────────
       const blocked = this.scanForForbiddenPatterns(code, languageId);
       if (blocked) {
         await this.redis.del(lockKey); // refund cooldown
-        socket.emit('submit:error', `Forbidden pattern detected: ${blocked}`);
+        console.warn(`[Moderation] Forbidden pattern "${blocked}" submitted by userId=${userId} in room=${roomId}`);
+        socket.emit('submit:error', {
+          code: 'FORBIDDEN_PATTERN',
+          message: `Forbidden function detected: ${blocked}`,
+        });
         return;
       }
 
-      // ── Step 5: Notify opponent that player submitted ──
+      // ── Step 5: Notify opponent ───────────────────────────────────────────
       socket.to(roomId).emit('opponent:submitted', { submittedAt: Date.now() });
 
-      // Track submission count
       if (isPlayer1) battleState.sub1Count++;
       else battleState.sub2Count++;
 
-      // Notify opponent of activity
       socket.to(roomId).emit('battle:opponent_activity', {
         submissionCount: isPlayer1 ? battleState.sub1Count : battleState.sub2Count,
       });
 
-      // Emit judging started to submitter — with totalTests so client can init rows
+      // ── Fetch problem data ────────────────────────────────────────────────
       const { problem, testCases } = await this.getProblemData(battleState.problemId);
       if (!problem || testCases.length === 0) {
-        socket.emit('submit:error', 'Problem data not found');
-        await this.redis.del(lockKey); // refund cooldown
+        socket.emit('submit:error', { code: 'NO_PROBLEM', message: 'Problem data not found.' });
+        await this.redis.del(lockKey);
         return;
       }
 
-      // ── Step 6: Run tests one-by-one and emit progress events ──
       const totalTests = testCases.length;
       socket.emit('submit:judging', { currentTest: 1, totalTests, message: 'Running test cases...' });
 
-      const judgeSummary = await JudgeService.judgeWithProgress(
-        code,
-        languageId,
-        testCases,
-        (current: number, total: number) => {
-          socket.emit('submit:judging', { currentTest: current, totalTests: total });
+      // ── Step 6: Judge with timeout guard (Case 13) ────────────────────────
+      let judgeSummary;
+      try {
+        judgeSummary = await Promise.race([
+          JudgeService.judgeWithProgress(
+            code,
+            languageId,
+            testCases,
+            (current: number, total: number) => {
+              socket.emit('submit:judging', { currentTest: current, totalTests: total });
+            }
+          ),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('JUDGE_TIMEOUT')), JUDGE_TIMEOUT_MS)
+          ),
+        ]);
+      } catch (err: any) {
+        // ── Case 13: Judge unreachable / timeout ──────────────────────────
+        if (err.message === 'JUDGE_TIMEOUT') {
+          await this.redis.del(lockKey); // refund cooldown
+          socket.emit('submit:judge_timeout', {
+            message: 'Execution service unavailable — your submit was not counted.',
+          });
+          return;
         }
-      );
+        throw err;
+      }
 
-      // ── Step 7: First-solve check (atomic) ──
-      const allPassed = judgeSummary.passedTests === judgeSummary.totalTests;
+      const { overallVerdict, passedTests, firstFailingTest } = judgeSummary;
+      const allPassed = passedTests === judgeSummary.totalTests;
+
+      // ── Case 5: Compile error — refund cooldown, no damage ────────────────
+      if (overallVerdict === 'CE') {
+        await this.redis.del(lockKey); // refund cooldown for CE
+        socket.emit('submit:result', {
+          verdict: 'CE',
+          passed: false,
+          passedTests: 0,
+          totalTests,
+          damage: 0,
+          error: firstFailingTest?.error,
+          lineNumber: firstFailingTest?.lineNumber,
+          results: judgeSummary.results.map(r => ({
+            passed: r.passed,
+            verdict: r.verdict,
+            runtimeMs: r.runtimeMs,
+            error: r.error,
+          })),
+        });
+        return;
+      }
+
+      // ── Step 7: First-solve check (atomic) ───────────────────────────────
       let isFirstSolve = false;
+      // ── Case 9: Already solved (resubmit after all-pass) ─────────────────
+      const alreadySolvedKey = `solved:${roomId}:${userId}`;
+      const alreadySolved = await this.redis.get(alreadySolvedKey);
+
       if (allPassed) {
         const claimed = await this.redis.set(`firstsolve:${roomId}`, userId, { NX: true });
         isFirstSolve = claimed !== null;
+        // Mark this player as having solved
+        await this.redis.setEx(alreadySolvedKey, 7200, '1');
       }
 
-      // ── Step 8: Calculate damage ──
+      // ── Step 8: Calculate damage ──────────────────────────────────────────
       const elapsedMs = Date.now() - battleState.startTimestamp;
       const timeLimitMs = (problem.timeLimitMs || 300000);
-      const damage = this.calculateDamage(
+
+      const { damage: rawDamage, breakdown } = this.calculateDamage(
         judgeSummary, elapsedMs, timeLimitMs, problem.p50RuntimeMs || 1000, isFirstSolve
       );
+      let damage = rawDamage;
 
-      // ── Step 9: Apply damage + check win ──
+      // ── Case 9: Resubmit after already solving ────────────────────────────
+      if (allPassed && alreadySolved) {
+        damage = Math.min(damage, 10); // small efficiency re-improvement bonus
+      }
+
+      // Enforce per-player 70-damage cap across all submissions
+      const totalDamageKey = isPlayer1 ? 'totalDamage1' : 'totalDamage2';
+      const playerTotalDamage = (battleState[totalDamageKey] as number) ?? 0;
+      const remainingCap = Math.max(0, MAX_DAMAGE_PER_PLAYER - playerTotalDamage);
+      damage = Math.min(damage, remainingCap);
+      (battleState[totalDamageKey] as any) = playerTotalDamage + damage;
+
+      // ── Step 9: Apply damage ──────────────────────────────────────────────
       if (damage > 0) {
         if (isPlayer1) battleState.hp2 = Math.max(0, battleState.hp2 - damage);
         else battleState.hp1 = Math.max(0, battleState.hp1 - damage);
@@ -209,66 +273,70 @@ export class BattleService {
       battleState.status = 'ACTIVE';
       await this.saveBattleState(roomId, battleState);
 
-      // Get usernames for display
       const attacker = await UserService.getUserById(userId);
       const attackerName = attacker?.username || 'Unknown';
-
-      // Track submission count in Redis
       const submissionCount = isPlayer1 ? battleState.sub1Count : battleState.sub2Count;
-
       const newOpponentHP = isPlayer1 ? battleState.hp2 : battleState.hp1;
 
-      // ── Step 10: Broadcast to BOTH players ──
-      // Emit unified result to entire room
+      // Collect hidden test summary for partial pass UI (Case 3)
+      const hiddenTotal = testCases.filter(tc => tc.isHidden).length;
+      const hiddenPassed = judgeSummary.results
+        .filter((r, i) => testCases[i]?.isHidden && r.passed)
+        .length;
+
+      // ── Step 10: Broadcast submit:result to both players ──────────────────
       this.io.to(roomId).emit('submit:result', {
         attackerId: userId,
         attackerName,
+        verdict: overallVerdict,
         passed: allPassed,
-        passedTests: judgeSummary.passedTests,
-        totalTests: judgeSummary.totalTests,
+        passedTests,
+        totalTests,
         damage,
         newOpponentHP: Math.max(0, newOpponentHP),
         avgRuntimeMs: Math.round(judgeSummary.avgRuntimeMs),
         isFirstSolve,
-        breakdown: {
-          base: damage,
-          speed: Math.round(damage * 0.3),
-          efficiency: Math.round(judgeSummary.avgRuntimeMs),
-          allPass: allPassed,
-          firstSolve: isFirstSolve,
-        },
+        isResubmit: allPassed && !!alreadySolved,
+        // Case 4: WA diff info
+        firstFailingTest: firstFailingTest ?? null,
+        // Case 3: hidden test summary
+        hiddenTotal,
+        hiddenPassed,
+        breakdown, // real values from spec formula
         submissionCount,
-        results: judgeSummary.results.map(r => ({
+        results: judgeSummary.results.map((r, i) => ({
           passed: r.passed,
+          verdict: r.verdict,
           runtimeMs: r.runtimeMs,
           error: r.error,
+          isHidden: testCases[i]?.isHidden ?? false,
         })),
       });
 
-      // Also broadcast damage/no_damage events for backward compat with HpBar
+      // Backward‑compat HP events
       if (damage > 0) {
         this.io.to(roomId).emit('battle:damage', {
           attackerName,
           damage,
           hp1: battleState.hp1,
           hp2: battleState.hp2,
-          passedTests: judgeSummary.passedTests,
-          totalTests: judgeSummary.totalTests,
+          passedTests,
+          totalTests,
         });
       } else {
         this.io.to(roomId).emit('battle:no_damage', {
           attackerName,
-          passedTests: judgeSummary.passedTests,
-          totalTests: judgeSummary.totalTests,
+          passedTests,
+          totalTests,
         });
       }
 
-      // ── Step 11: Check win condition ──
+      // ── Step 11: Check win condition ──────────────────────────────────────
       if (battleState.hp1 <= 0 || battleState.hp2 <= 0) {
         await this.endBattle(roomId, battleState);
       }
 
-      // ── Step 12: Save submission to DB for replay ──
+      // ── Step 12: Save submission to DB ────────────────────────────────────
       try {
         await this.saveSubmission({
           matchId: battleState.matchId,
@@ -276,8 +344,8 @@ export class BattleService {
           problemId: battleState.problemId,
           code,
           language: this.languageIdToName(languageId),
-          passedTests: judgeSummary.passedTests,
-          totalTests: judgeSummary.totalTests,
+          passedTests,
+          totalTests,
           execTimeMs: Math.round(judgeSummary.avgRuntimeMs),
           damageDealt: damage,
         });
@@ -287,8 +355,7 @@ export class BattleService {
 
     } catch (error) {
       console.error('[Battle] Submit error:', error);
-      socket.emit('submit:error', 'Execution failed');
-      // Reset to ACTIVE
+      socket.emit('submit:error', { code: 'INTERNAL', message: 'Execution failed — please try again.' });
       const s = await this.getBattleState(roomId);
       if (s && s.status === 'JUDGING') {
         s.status = 'ACTIVE';
@@ -309,18 +376,16 @@ export class BattleService {
         socket.emit('error', 'Not in this battle');
         return;
       }
-
       const isPlayer1 = battleState.player1Id === userId;
       if (isPlayer1) battleState.hp1 = 0;
       else battleState.hp2 = 0;
-
       await this.endBattle(roomId, battleState, isPlayer1 ? battleState.player2Id : battleState.player1Id);
     } catch (e) {
       console.error('[Battle] Forfeit error:', e);
     }
   }
 
-  /** Start countdown (called from index.ts socket event) */
+  /** Start countdown then battle, then arm server-side timer */
   async startCountdown(roomId: string): Promise<void> {
     const battleState = await this.getBattleState(roomId);
     if (!battleState || battleState.status !== 'WAITING') return;
@@ -335,10 +400,22 @@ export class BattleService {
     }
 
     setTimeout(async () => {
-      battleState.status = 'ACTIVE';
-      battleState.startTimestamp = Date.now();
-      await this.saveBattleState(roomId, battleState);
+      const bs = await this.getBattleState(roomId);
+      if (!bs) return;
+      bs.status = 'ACTIVE';
+      bs.startTimestamp = Date.now();
+      await this.saveBattleState(roomId, bs);
       this.io.to(roomId).emit('battle:start');
+
+      // ─── Phase 6: server-side timer ─────────────────────────────────────
+      const timeLimitMs = (bs.timeLimitSeconds || 300) * 1000;
+      setTimeout(async () => {
+        const current = await this.getBattleState(roomId);
+        if (!current || current.status !== 'ACTIVE') return; // already ended
+        // Higher HP wins; equal HP → draw (player1 wins tiebreak)
+        const winnerId = current.hp1 >= current.hp2 ? current.player1Id : current.player2Id;
+        await this.endBattle(roomId, current, winnerId, 'timer_expired');
+      }, timeLimitMs);
     }, 3000);
   }
 
@@ -346,8 +423,12 @@ export class BattleService {
   async endBattle(
     roomId: string,
     battleState: BattleState,
-    overrideWinnerId?: string
+    overrideWinnerId?: string,
+    reason: string = 'hp_depleted'
   ): Promise<void> {
+    // Double-end guard
+    if (battleState.status === 'ENDED') return;
+
     const winnerId = overrideWinnerId || (
       battleState.hp1 > battleState.hp2 ? battleState.player1Id : battleState.player2Id
     );
@@ -359,7 +440,6 @@ export class BattleService {
     await this.saveBattleState(roomId, battleState);
 
     try {
-      // Get current ELOs for proper calculation
       const [winner, loser] = await Promise.all([
         UserService.getUserById(winnerId),
         UserService.getUserById(loserId),
@@ -371,7 +451,6 @@ export class BattleService {
 
       await UserService.updateBattleStats(winnerId, loserId, winnerChange, loserChange);
 
-      // Check achievements
       const battleDurationMs = Date.now() - battleState.startTimestamp;
       const winnerDamageReceived = winnerId === battleState.player1Id
         ? INITIAL_HP - battleState.hp1
@@ -387,33 +466,33 @@ export class BattleService {
         firstWin: (winnerUser?.wins || 0) === 0,
       });
 
-      // Update winner streak
       await UserService.incrementWinStreak(winnerId);
       await UserService.resetWinStreak(loserId);
 
-      // Notify room
       this.io.to(roomId).emit('battle:end', {
         winnerId,
         winnerName: winner?.username || 'Unknown',
         loserId,
+        loserName: loser?.username || 'Unknown',
+        reason,
         finalHp1: battleState.hp1,
         finalHp2: battleState.hp2,
         winnerEloChange: winnerChange,
         loserEloChange: loserChange,
+        winnerNewElo: winnerElo + winnerChange,
+        loserNewElo: loserElo + loserChange,
+        battleDurationMs,
         newAchievements: newAchievements.map(a => ({ id: a.id, name: a.name, icon: a.icon })),
       });
 
-      // Clean up Redis after 30s
       setTimeout(() => this.redis.del(`battle:${roomId}`), 30000);
-
-      console.log(`[Battle] End: ${winner?.username} wins +${winnerChange} ELO`);
-
+      console.log(`[Battle] End (${reason}): ${winner?.username} wins +${winnerChange} ELO`);
     } catch (e) {
       console.error('[Battle] End error:', e);
     }
   }
 
-  /** Proper ELO calculation: K × (actual − expected) */
+  /** ELO calculation */
   private calculateEloChange(
     winnerElo: number,
     loserElo: number,
@@ -421,55 +500,49 @@ export class BattleService {
     loserGames: number,
   ): { winnerChange: number; loserChange: number } {
     const expected = 1 / (1 + Math.pow(10, (loserElo - winnerElo) / 400));
-
-    // K factor decreases as you play more games
     const winnerK = winnerGames < 30 ? 40 : winnerGames < 100 ? 32 : 24;
     const loserK = loserGames < 30 ? 40 : loserGames < 100 ? 32 : 24;
-
     const winnerChange = Math.round(winnerK * (1 - expected));
     const loserChange = Math.round(loserK * (0 - (1 - expected)));
-
     return { winnerChange: Math.max(1, winnerChange), loserChange: Math.min(-1, loserChange) };
   }
 
-  /** Damage calculation (with first-solve bonus) */
+  /** Damage calculation — matches Phase 4 spec exactly */
   private calculateDamage(
-    judgeSummary: { passedTests: number; totalTests: number; avgRuntimeMs: number },
+    judgeSummary: { passedTests: number; totalTests: number; avgRuntimeMs: number; overallVerdict: Verdict },
     elapsedMs: number,
     timeLimitMs: number,
     p50RuntimeMs: number,
     isFirstSolve: boolean = false
-  ): number {
+  ): { damage: number; breakdown: { base: number; speed: number; efficiency: number; allPass: number; firstSolve: number; chip: number } } {
     const { passedTests, totalTests, avgRuntimeMs } = judgeSummary;
 
-    if (passedTests === 0) return 0;
+    const passRatio = passedTests / totalTests;
+    const speedMult = Math.max(0.5, 1 - elapsedMs / timeLimitMs);
+    const base = Math.round(20 * passRatio * speedMult);
+    const allPassed = passedTests === totalTests;
+    const effBonus = (allPassed && avgRuntimeMs > 0 && avgRuntimeMs < p50RuntimeMs) ? 10 : 0;
+    const allBonus = allPassed ? 15 : 0;
+    const firstBonus = isFirstSolve ? 25 : 0;
+    const chip = passedTests * 2; // always applied, even on wrong answer
 
-    if (passedTests < totalTests) {
-      // Partial: chip damage = 5 per test passed
-      return passedTests * 5;
-    }
+    const damage = Math.min(70, base + effBonus + allBonus + firstBonus + chip);
 
-    // All passed — full damage formula
-    // Speed multiplier: 1.0 at start, 0.5 at time limit
-    const speedMult = Math.max(0.5, 1 - (elapsedMs / timeLimitMs) * 0.5);
-
-    // Efficiency bonus: fast solution gets up to +30
-    const efficiencyBonus = avgRuntimeMs < p50RuntimeMs
-      ? Math.round(30 * (1 - avgRuntimeMs / p50RuntimeMs))
-      : 0;
-
-    // First-solve bonus: +20 for being the first to pass all tests
-    const firstSolveBonus = isFirstSolve ? 20 : 0;
-
-    const baseDamage = 80;
-    const damage = Math.round(baseDamage * speedMult) + efficiencyBonus + firstSolveBonus;
-
-    return Math.min(damage, 140); // Cap at 140 (raised for first-solve)
+    return {
+      damage,
+      breakdown: {
+        base,
+        speed: Math.round(speedMult * 100), // as integer percentage
+        efficiency: effBonus,
+        allPass: allBonus,
+        firstSolve: firstBonus,
+        chip,
+      },
+    };
   }
 
-  /** Security scan — reject code with dangerous patterns */
-  private scanForForbiddenPatterns(code: string, languageId: number): string | null {
-    // Patterns that could be used for code injection / sandbox escape
+  /** Security scan — reject dangerous patterns */
+  private scanForForbiddenPatterns(code: string, _languageId: number): string | null {
     const forbiddenPatterns: Array<{ regex: RegExp; label: string }> = [
       { regex: /\bprocess\.exit\b/i, label: 'process.exit' },
       { regex: /\brequire\s*\(\s*['"]child_process['"]\s*\)/i, label: 'child_process' },
@@ -480,11 +553,10 @@ export class BattleService {
       { regex: /\bspawn\s*\(/i, label: 'spawn()' },
       { regex: /\bimport\s*\(\s*['"]os['"]\s*\)/i, label: 'os import' },
       { regex: /\b__import__\s*\(/i, label: '__import__' },
-      { regex: /\bopen\s*\(\s*['"]\//i, label: 'file read' },
+      { regex: /\bopen\s*\(\s*['"]\//, label: 'file read' },
       { regex: /system\s*\(/i, label: 'system()' },
       { regex: /Runtime\.getRuntime\(\)/i, label: 'Runtime.getRuntime()' },
     ];
-
     for (const { regex, label } of forbiddenPatterns) {
       if (regex.test(code)) return label;
     }
@@ -498,7 +570,6 @@ export class BattleService {
   }
 
   private async saveBattleState(roomId: string, state: BattleState): Promise<void> {
-    // Update heartbeat on every save
     state.lastHeartbeat = Date.now();
     await this.redis.setEx(`battle:${roomId}`, 7200, JSON.stringify(state));
   }
@@ -510,17 +581,13 @@ export class BattleService {
   private async getProblemData(problemId: string) {
     try {
       const { prisma } = await import('../lib/prisma');
-      const problem = await prisma.problem.findUnique({
-        where: { id: problemId },
-      });
+      const problem = await prisma.problem.findUnique({ where: { id: problemId } });
       if (!problem) return { problem: null, testCases: [] };
-
       const testCases = (problem.testCases as unknown as any[]).map((tc: any) => ({
         input: tc.input,
         expectedOutput: tc.expectedOutput,
         isHidden: tc.isHidden || false,
       }));
-
       return { problem, testCases };
     } catch (e) {
       console.error('[Battle] getProblemData error:', e);
@@ -550,52 +617,5 @@ export class BattleService {
       74: 'typescript', 68: 'php', 72: 'ruby', 60: 'go',
     };
     return map[id] || 'unknown';
-  }
-
-  /** Redis Distributed Lock Implementation */
-  private async acquireDistributedLock(lockKey: string, timeoutSeconds: number): Promise<boolean> {
-    try {
-      const lockValue = `${Date.now()}-${Math.random()}`;
-      const result = await this.redis.set(
-        lockKey, 
-        lockValue, 
-        {
-          NX: true, // Only set if key doesn't exist
-          EX: timeoutSeconds // Auto-expire after timeout
-        }
-      );
-      
-      if (result === 'OK') {
-        // Store lock value for later release
-        await this.redis.setEx(`${lockKey}:value`, timeoutSeconds, lockValue);
-        return true;
-      }
-      
-      return false;
-    } catch (error) {
-      console.error('[Lock] Error acquiring lock:', error);
-      return false;
-    }
-  }
-
-  private async releaseDistributedLock(lockKey: string): Promise<void> {
-    try {
-      const lockValue = await this.redis.get(`${lockKey}:value`);
-      if (!lockValue) return;
-      
-      // Use Lua script for atomic lock release
-      const luaScript = `
-        if redis.call("get", "${lockKey}:value") == "${lockValue}" then
-          return redis.call("del", "${lockKey}")
-        else
-          return 0
-        end
-      `;
-      
-      await this.redis.eval(luaScript);
-      await this.redis.del(`${lockKey}:value`);
-    } catch (error) {
-      console.error('[Lock] Error releasing lock:', error);
-    }
   }
 }

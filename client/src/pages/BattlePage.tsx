@@ -20,6 +20,7 @@ const LANGUAGES = [
 
 interface DamageToast { id: string; text: string; color: string; }
 interface AchievementToast { id: string; name: string; icon: string; }
+interface DamageFloatItem { id: string; damage: number; isMine: boolean; }
 
 export const BattlePage: React.FC = () => {
   const { roomId: paramRoomId } = useParams<{ roomId: string }>();
@@ -47,6 +48,14 @@ export const BattlePage: React.FC = () => {
   const [hasAllPassed, setHasAllPassed] = useState(false); // permanent for this battle
   const [judgingProgress, setJudgingProgress] = useState<string>(''); // "Running test 2/8..."
   const [testCases, setTestCases] = useState<TestCaseStatus[]>([]);  // live test case rows
+
+  // ── Animation states ──
+  const [damageFloats, setDamageFloats] = useState<DamageFloatItem[]>([]);
+  const [showFirstSolve, setShowFirstSolve] = useState(false);
+  const [showOpponentFirstSolve, setShowOpponentFirstSolve] = useState(false);
+  const [submissionCount, setSubmissionCount] = useState(0);
+  const [opponentEvent, setOpponentEvent] = useState<string>('');
+  const [opponentPulse, setOpponentPulse] = useState<string>('');
 
   const timerRef = useRef<number | null>(null);
   const isPlayer1Ref = useRef<boolean | null>(null); // null = unknown until state_sync
@@ -87,6 +96,10 @@ export const BattlePage: React.FC = () => {
     sock.on('battle:start', (data: any) => {
       setCountdown(null);
       setStatus('ACTIVE');
+      // Set puzzle data from server
+      if (data.puzzle) {
+        setBattle(data.roomId || roomId || paramRoomId, data.puzzle, opponentName);
+      }
       // Resync time from server if provided
       if (data?.timeLimitSeconds) setTimeRemaining(data.timeLimitSeconds);
     });
@@ -119,8 +132,9 @@ export const BattlePage: React.FC = () => {
       addToast(`❌ ${data.attackerName} failed (${data.passedTests}/${data.totalTests})`, 'var(--text-secondary)');
     });
 
-    sock.on('battle:opponent_activity', (data: any) => {
-      setOpponentActivity(data.submissionCount);
+    // Opponent activity
+    sock.on('opponent:submitted', () => {
+      showOpponentPulse('Opponent submitting...');
     });
 
     sock.on('battle:time_warning', () => {
@@ -145,36 +159,7 @@ export const BattlePage: React.FC = () => {
 
     // ── Submit state machine transitions ──
     sock.on('submit:received', () => {
-      setSubmitState('submitting');
-    });
-
-    sock.on('submit:judging', (data: any) => {
       setSubmitState('judging');
-      const current = data?.currentTest ?? 0;
-      const total = data?.totalTests ?? 0;
-
-      if (current && total) {
-        setJudgingProgress(`Running test ${current}/${total}...`);
-
-        // Build test case rows with live status
-        setTestCases(prev => {
-          // Initialize rows on first event or if total changed
-          const rows: TestCaseStatus[] = prev.length === total
-            ? [...prev]
-            : Array.from({ length: total }, (_, i) => ({ index: i, status: 'pending' as const }));
-
-          // Mark previous tests as passed (server sends them sequentially)
-          for (let i = 0; i < current - 1; i++) {
-            if (rows[i]) rows[i] = { ...rows[i], status: 'passed' };
-          }
-          // Mark current test as running
-          if (rows[current - 1]) rows[current - 1] = { ...rows[current - 1], status: 'running' };
-
-          return rows;
-        });
-      } else {
-        setJudgingProgress('Running tests...');
-      }
     });
 
     sock.on('submit:result', (data: any) => {
@@ -182,21 +167,45 @@ export const BattlePage: React.FC = () => {
       setSubmitResult(data);
       setTimeout(() => setSubmitResult(null), 5000);
       setJudgingProgress('');
-      setTestCases([]);  // clear judging rows
+      setTestCases([]);
 
       // Clear safety timeout
       if (submitTimeoutRef.current) clearTimeout(submitTimeoutRef.current);
+
+      const isMine = data.attackerId === user?.id;
+
+      // Show damage float animation
+      showDamageFloat(data.damage, isMine);
 
       // Determine next submitState based on result
       const allPassed = data.passed || data.passedTests === data.totalTests;
       if (allPassed) {
         setHasAllPassed(true);
         setSubmitState('all_passed');
+        if (data.isFirstSolve) {
+          triggerConfetti();
+          showFirstSolveBanner();
+        }
       } else if (data.passedTests > 0) {
         setSubmitState('partial');
       } else {
         setSubmitState('failed');
       }
+
+      // Show damage breakdown toast for my submissions
+      if (isMine) {
+        showDamageToast(data.breakdown, data.damage);
+        setSubmissionBadge(data.submissionCount);
+      } else {
+        // Opponent event
+        showOpponentEvent(`Opponent dealt ${data.damage} damage!`);
+        if (data.isFirstSolve) {
+          showOpponentFirstSolveWarning();
+        }
+      }
+
+      // Animate HP bar
+      animateHPBar(isMine ? 'opponent' : 'self', data.newOpponentHP, data.damage);
 
       // After 3s, transition partial/failed back to idle (or all_passed if solved)
       setTimeout(() => {
@@ -210,12 +219,12 @@ export const BattlePage: React.FC = () => {
     });
 
     // Error handling
-    sock.on('submit:error', (msg: string) => {
+    sock.on('submit:error', ({ code: errorCode }: { code: string }) => {
       setSubmitState(hasAllPassed ? 'all_passed' : 'idle');
       setStatus('ACTIVE');
       setJudgingProgress('');
       setTestCases([]);  // clear judging rows
-      addToast(`⚠️ ${msg}`, 'var(--red)');
+      addToast(`⚠️ ${errorCode}`, 'var(--red)');
       if (submitTimeoutRef.current) clearTimeout(submitTimeoutRef.current);
     });
 
@@ -251,6 +260,19 @@ export const BattlePage: React.FC = () => {
       if (data.status === 'ACTIVE') {
         setCountdown(null);
         setStatus('ACTIVE');
+        // Fetch puzzle data if missing during rejoin
+        if (!puzzle && data.roomId) {
+          fetch(`/api/problems/${data.problemId || ''}`)
+            .then(res => res.json())
+            .then(problemData => {
+              if (problemData.id) {
+                setBattle(data.roomId, problemData, opponentName);
+              }
+            })
+            .catch(() => {
+              console.error('Failed to fetch puzzle data on rejoin');
+            });
+        }
       }
     });
 
@@ -283,6 +305,77 @@ export const BattlePage: React.FC = () => {
     setDamageToasts(prev => [...prev.slice(-4), { id, text, color }]);
     setTimeout(() => setDamageToasts(prev => prev.filter(t => t.id !== id)), 4000);
   };
+
+  // ── Animation helper functions ──
+  const showDamageFloat = useCallback((damage: number, isMine: boolean) => {
+    const id = Math.random().toString(36);
+    setDamageFloats(prev => [...prev, { id, damage, isMine }]);
+    setTimeout(() => {
+      setDamageFloats(prev => prev.filter(d => d.id !== id));
+    }, 1200);
+  }, []);
+
+  const showFirstSolveBanner = useCallback(() => {
+    setShowFirstSolve(true);
+    setTimeout(() => setShowFirstSolve(false), 4000);
+  }, []);
+
+  const showOpponentFirstSolveWarning = useCallback(() => {
+    setShowOpponentFirstSolve(true);
+    setTimeout(() => setShowOpponentFirstSolve(false), 4000);
+  }, []);
+
+  const showOpponentEvent = useCallback((text: string) => {
+    setOpponentEvent(text);
+    setTimeout(() => setOpponentEvent(''), 3000);
+  }, []);
+
+  const showOpponentPulse = useCallback((text: string) => {
+    setOpponentPulse(text);
+    setTimeout(() => setOpponentPulse(''), 2000);
+  }, []);
+
+  const showTestResults = useCallback((results: any[]) => {
+    // Results are shown via testCases state with stagger animation
+    const newTestCases: TestCaseStatus[] = results.map((r, i) => ({
+      index: i,
+      status: r.passed ? 'passed' : 'failed',
+    }));
+    setTestCases(newTestCases);
+  }, []);
+
+  const triggerConfetti = useCallback(() => {
+    // Confetti effect - could be implemented with canvas or CSS
+    console.log('[Confetti] First solve celebration!');
+  }, []);
+
+  const setSubmissionBadge = useCallback((count: number) => {
+    setSubmissionCount(count);
+  }, []);
+
+  const showResultsScreen = useCallback(() => {
+    // Results screen is shown via status === 'ENDED'
+  }, []);
+
+  const showDamageToast = useCallback((breakdown: any, totalDamage: number) => {
+    const parts: string[] = [];
+    parts.push(`Base ${breakdown.base}`);
+    if (breakdown.speed > 0) parts.push(`Speed ×${(breakdown.speed / 100).toFixed(2)}`);
+    if (breakdown.efficiency > 0) parts.push(`Efficiency +${breakdown.efficiency}`);
+    if (breakdown.allPass > 0) parts.push(`All Pass +${breakdown.allPass}`);
+    if (breakdown.firstSolve > 0) parts.push(`First Solve +${breakdown.firstSolve}`);
+    if (breakdown.chip > 0) parts.push(`Chip +${breakdown.chip}`);
+
+    addToast(`${parts.join(' + ')} = ${totalDamage} DMG!`, 'var(--green)');
+  }, []);
+
+  const animateHPBar = useCallback((target: 'self' | 'opponent', newHP: number, damage: number) => {
+    // HP animation is handled by the HpBar component via state updates
+    if (target === 'self') {
+      // Animate own HP taking damage
+      addToast(`Received ${damage} damage!`, 'var(--red)');
+    }
+  }, []);
 
   // ── Cooldown timer with visible countdown ──
   const startCooldownTimer = useCallback((seconds: number) => {
@@ -323,10 +416,18 @@ export const BattlePage: React.FC = () => {
       addToast('Room not found — try refreshing', 'var(--red)');
       return;
     }
-    // Guard 4: not in a non-clickable state
-    if (['disabled', 'submitting', 'judging', 'cooldown'].includes(submitState)) return;
-    // Guard 5: not slowed by spell
-    if (isSlowed) return;
+    // Guard 4: cooldown check with toast
+    if (submitState === 'cooldown') {
+      addToast(`Wait ${cooldownLeft}s before submitting again`, 'var(--gold)');
+      return;
+    }
+    // Guard 5: not in other non-clickable states
+    if (['disabled', 'submitting', 'judging'].includes(submitState)) return;
+    // Guard 6: not slowed by spell
+    if (isSlowed) {
+      addToast('🌀 Spell effect active — submission slowed', 'var(--magenta)');
+      return;
+    }
 
     // Bug #6: Read code from Monaco ref (not stale React state)
     const freshCode = editorRef.current?.getValue() ?? '';
@@ -337,19 +438,22 @@ export const BattlePage: React.FC = () => {
 
     // Transition to submitting state
     setSubmitState('submitting');
+    
+    // Optimistic cooldown (server may correct)
+    startCooldownTimer(8);
 
     socket.emit('battle:submit', {
       roomId: activeRoomId,
       userId: user?.id,
       code: freshCode,
-      languageId: langId,   // server expects languageId (number)
+      language: langId,   // server expects language (not languageId)
       submittedAt: Date.now(),
     });
 
     // Timeout safety: if no response in 12s → reset state
     submitTimeoutRef.current = setTimeout(() => {
       setSubmitState(hasAllPassed ? 'all_passed' : 'idle');
-      addToast('Server took too long — try again', 'var(--red)');
+      addToast('No response from server', 'var(--red)');
     }, 12000);
   }, [socket, roomId, paramRoomId, langId, submitState, status, isSlowed, user, hasAllPassed]);
 
@@ -480,8 +584,12 @@ export const BattlePage: React.FC = () => {
                 )}
               </>
             ) : (
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', color: 'var(--text-muted)' }}>
-                Loading puzzle...
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', color: 'var(--text-muted)', flexDirection: 'column', gap: 16 }}>
+                <div className="spinner" />
+                <p>Loading puzzle...</p>
+                <p style={{ fontSize: '0.8rem', opacity: 0.7 }}>
+                  {status === 'ACTIVE' ? 'Battle started - fetching problem data...' : 'Waiting for battle to start...'}
+                </p>
               </div>
             )}
           </div>
@@ -596,6 +704,148 @@ export const BattlePage: React.FC = () => {
           )}
         </div>
       </div>
+
+      {/* ── Damage Floats ────────────────────────────────────*/}
+      {damageFloats.map(df => (
+        <div
+          key={df.id}
+          className="damage-float"
+          style={{
+            position: 'fixed',
+            left: df.isMine ? '70%' : '30%',
+            top: '40%',
+            transform: 'translate(-50%, -50%)',
+            fontSize: '3rem',
+            fontWeight: 900,
+            fontFamily: 'var(--font-code)',
+            color: df.isMine ? 'var(--green)' : 'var(--red)',
+            textShadow: `0 0 20px ${df.isMine ? 'rgba(0,255,136,0.8)' : 'rgba(255,48,96,0.8)'}`,
+            pointerEvents: 'none',
+            zIndex: 100,
+            animation: 'damageFloatUp 1.2s ease-out forwards',
+          }}
+        >
+          {df.isMine ? '+' : ''}{df.damage}
+        </div>
+      ))}
+
+      {/* ── First Solve Banners ─────────────────────────────*/}
+      {showFirstSolve && (
+        <div
+          style={{
+            position: 'fixed',
+            top: 100,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            background: 'linear-gradient(135deg, rgba(0,255,136,0.95), rgba(0,200,100,0.95))',
+            border: '2px solid var(--green)',
+            borderRadius: 'var(--radius-md)',
+            padding: '20px 40px',
+            zIndex: 100,
+            animation: 'slideDown 0.5s ease, glowPulse 1s ease-in-out infinite alternate',
+            boxShadow: '0 0 40px rgba(0,255,136,0.5)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
+            <span style={{ fontSize: '2rem' }}>🎉</span>
+            <div style={{ textAlign: 'center' }}>
+              <div style={{ fontWeight: 900, color: '#fff', fontSize: '1.2rem' }}>
+                FIRST SOLVE! +25 BONUS
+              </div>
+              <div style={{ fontSize: '0.85rem', color: 'rgba(255,255,255,0.9)' }}>
+                You were the first to solve this puzzle!
+              </div>
+            </div>
+            <span style={{ fontSize: '2rem' }}>🎉</span>
+          </div>
+        </div>
+      )}
+
+      {showOpponentFirstSolve && (
+        <div
+          style={{
+            position: 'fixed',
+            top: 100,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            background: 'rgba(255,48,96,0.95)',
+            border: '2px solid var(--red)',
+            borderRadius: 'var(--radius-md)',
+            padding: '16px 32px',
+            zIndex: 100,
+            animation: 'warningPulse 0.5s ease-in-out infinite, slideDown 0.3s ease',
+            boxShadow: '0 0 30px rgba(255,48,96,0.5)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <span style={{ fontSize: '1.5rem' }}>⚠️</span>
+            <div>
+              <div style={{ fontWeight: 800, color: '#fff', fontSize: '1rem' }}>
+                Opponent solved it!
+              </div>
+              <div style={{ fontSize: '0.8rem', color: 'rgba(255,255,255,0.8)' }}>
+                Hurry up and finish!
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── Opponent Pulse ───────────────────────────────────*/}
+      {opponentPulse && (
+        <div
+          style={{
+            position: 'fixed',
+            bottom: 120,
+            right: 24,
+            background: 'rgba(255,0,128,0.2)',
+            border: '1px solid var(--magenta)',
+            borderRadius: 'var(--radius-md)',
+            padding: '8px 16px',
+            zIndex: 50,
+            animation: 'pulse 1s ease-in-out infinite',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+          }}
+        >
+          <span
+            style={{
+              width: 8,
+              height: 8,
+              borderRadius: '50%',
+              background: 'var(--magenta)',
+              animation: 'blink 0.5s ease-in-out infinite',
+            }}
+          />
+          <span style={{ color: 'var(--magenta)', fontWeight: 700, fontSize: '0.85rem' }}>
+            {opponentPulse}
+          </span>
+        </div>
+      )}
+
+      {/* ── Opponent Event Toast ─────────────────────────────*/}
+      {opponentEvent && (
+        <div
+          style={{
+            position: 'fixed',
+            top: 140,
+            right: 16,
+            background: 'var(--bg-card)',
+            border: '1px solid var(--red)',
+            borderRadius: 'var(--radius-md)',
+            padding: '8px 14px',
+            zIndex: 40,
+            animation: 'toastInRight 0.3s ease',
+            boxShadow: '0 0 20px rgba(255,48,96,0.2)',
+            color: 'var(--red)',
+            fontWeight: 700,
+            fontSize: '0.85rem',
+          }}
+        >
+          {opponentEvent}
+        </div>
+      )}
 
       {/* ── Countdown Overlay ──────────────────────────────────*/}
       {countdown !== null && (
