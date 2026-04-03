@@ -136,7 +136,7 @@ io.on('connection', (socket) => {
     }
 
     await matchmakingService.addToQueue(userId);
-    socket.emit('queue:joined', { queueSize: 2 }); // Mock queue size
+    socket.emit('queue:joined', { queueSize: matchmakingService.getQueueSize() });
   });
 
   socket.on('queue:leave', async () => {
@@ -169,6 +169,11 @@ io.on('connection', (socket) => {
 
   // Handle match found response to start countdown
   socket.on('battle:ready', async (data: { roomId: string }) => {
+    const userId = (socket as any).userId;
+    if (!userId) return;
+    
+    // Join the battle room
+    socket.join(data.roomId);
     await battleService.startCountdown(data.roomId);
   });
 

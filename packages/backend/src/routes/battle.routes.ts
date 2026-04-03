@@ -4,7 +4,7 @@ import { judgeService } from '../services/judge.service';
 import { redisService } from '../services/redis.service';
 import { SupportedLanguage } from '@code-clash/shared-types';
 
-const router = Router();
+const router: Router = Router();
 
 // All battle routes require auth
 router.use(authMiddleware.authenticate);
@@ -14,7 +14,7 @@ router.post('/execute', async (req: any, res: Response) => {
   try {
     const { code, language, roomId } = req.body;
 
-    if (!code || !language || !roomId) {
+    if (!code || !code.trim() || !language || !roomId) {
       return res.status(400).json({ error: 'code, language and roomId are required' });
     }
 

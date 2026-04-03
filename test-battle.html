@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Test Battle System</title>
+    <script src="https://cdn.socket.io/4.7.4/socket.io.min.js"></script>
+</head>
+<body>
+    <h1>Code Clash Battle Test</h1>
+    <div>
+        <h2>Player 1</h2>
+        <input type="email" id="email1" placeholder="Email">
+        <input type="password" id="password1" placeholder="Password">
+        <button onclick="login(1)">Login</button>
+        <button onclick="joinQueue(1)">Join Queue</button>
+        <div id="status1"></div>
+    </div>
+    
+    <div>
+        <h2>Player 2</h2>
+        <input type="email" id="email2" placeholder="Email">
+        <input type="password" id="password2" placeholder="Password">
+        <button onclick="login(2)">Login</button>
+        <button onclick="joinQueue(2)">Join Queue</button>
+        <div id="status2"></div>
+    </div>
+
+    <div id="battle-info"></div>
+
+    <script>
+        const sockets = {};
+        const tokens = {};
+
+        async function login(playerNum) {
+            const email = document.getElementById(`email${playerNum}`).value;
+            const password = document.getElementById(`password${playerNum}`).value;
+            
+            try {
+                const response = await fetch('http://localhost:3001/auth/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ email, password })
+                });
+                
+                const data = await response.json();
+                if (response.ok) {
+                    tokens[playerNum] = data.token;
+                    document.getElementById(`status${playerNum}`).innerHTML = `Logged in as ${data.user.username}`;
+                    connectSocket(playerNum);
+                } else {
+                    document.getElementById(`status${playerNum}`).innerHTML = `Login failed: ${data.error}`;
+                }
+            } catch (error) {
+                document.getElementById(`status${playerNum}`).innerHTML = `Error: ${error.message}`;
+            }
+        }
+
+        function connectSocket(playerNum) {
+            const socket = io('http://localhost:3001');
+            sockets[playerNum] = socket;
+            
+            socket.on('connect', () => {
+                console.log(`Player ${playerNum} connected`);
+                socket.emit('authenticate', { token: tokens[playerNum] });
+            });
+
+            socket.on('authenticated', (data) => {
+                console.log(`Player ${playerNum} authenticated`, data);
+            });
+
+            socket.on('queue:joined', (data) => {
+                document.getElementById(`status${playerNum}`).innerHTML = `In queue (${data.queueSize} players)`;
+            });
+
+            socket.on('match:found', (data) => {
+                document.getElementById('battle-info').innerHTML = `
+                    <h3>Match Found!</h3>
+                    <p>Room: ${data.roomId}</p>
+                    <p>Opponent: ${data.opponentName}</p>
+                    <p>Puzzle: ${data.puzzle.title}</p>
+                    <button onclick="readyForBattle(${playerNum}, '${data.roomId}')">Ready</button>
+                `;
+            });
+
+            socket.on('battle:countdown', (data) => {
+                document.getElementById('battle-info').innerHTML += `<p>Countdown: ${data.secondsLeft}</p>`;
+            });
+
+            socket.on('battle:start', () => {
+                document.getElementById('battle-info').innerHTML += '<p>BATTLE STARTED!</p>';
+            });
+
+            socket.on('battle:damage', (data) => {
+                document.getElementById('battle-info').innerHTML += `<p>${data.attackerName} dealt ${data.damage} damage! HP: ${data.hp1} vs ${data.hp2}</p>`;
+            });
+
+            socket.on('battle:end', (data) => {
+                document.getElementById('battle-info').innerHTML += `<p>BATTLE ENDED! Winner: ${data.winnerName}</p>`;
+            });
+
+            socket.on('error', (error) => {
+                console.error(`Player ${playerNum} error:`, error);
+            });
+        }
+
+        function joinQueue(playerNum) {
+            if (sockets[playerNum]) {
+                sockets[playerNum].emit('queue:join', { userId: `user${playerNum}` });
+            }
+        }
+
+        function readyForBattle(playerNum, roomId) {
+            if (sockets[playerNum]) {
+                sockets[playerNum].emit('battle:ready', { roomId });
+            }
+        }
+    </script>
+</body>
+</html>

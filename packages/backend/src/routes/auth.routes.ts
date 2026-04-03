@@ -1,10 +1,8 @@
 import { Router, Request, Response } from 'express';
-import bcrypt from 'bcrypt';
-import { v4 as uuidv4 } from 'uuid';
 import { authMiddleware } from '../middleware/auth.middleware';
 import { User } from '../models/user.model';
 
-const router = Router();
+const router: Router = Router();
 
 // POST /api/auth/register
 router.post('/register', async (req: Request, res: Response) => {
@@ -14,6 +12,10 @@ router.post('/register', async (req: Request, res: Response) => {
     if (!username || !email || !password) {
       return res.status(400).json({ error: 'username, email and password are required' });
     }
+
+    // Dynamic imports for ES modules compatibility
+    const { v4: uuidv4 } = await import('uuid');
+    const bcrypt = (await import('bcryptjs')).default;
 
     // Check for existing user
     const existing = await User.findOne({ $or: [{ email }, { username }] });

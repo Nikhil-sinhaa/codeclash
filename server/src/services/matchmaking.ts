@@ -1,17 +1,80 @@
 import { Server, Socket } from 'socket.io';
 import { createClient, RedisClientType } from 'redis';
-import { 
-  User, 
-  Battle, 
-  Puzzle, 
-  BattleState, 
-  QueueJoinEvent, 
-  BattleSubmitEvent, 
-  BattleForfeitEvent,
-  MatchFoundEvent,
-  BattleDamageEvent,
-  BattleEndEvent
-} from '@code-clash/shared-types/mvp-types';
+import { UserService } from './userService';
+
+// Local interfaces for MVP
+interface User {
+  id: string;
+  username: string;
+  email: string;
+}
+
+interface Battle {
+  id: string;
+  roomId: string;
+  player1Id: string;
+  player2Id: string;
+  puzzleId: string;
+  createdAt: Date;
+}
+
+interface BattleState {
+  player1Id: string;
+  player2Id: string;
+  hp1: number;
+  hp2: number;
+  startTimestamp: number;
+  status: 'WAITING' | 'COUNTDOWN' | 'ACTIVE' | 'ENDED';
+  sub1Count: number;
+  sub2Count: number;
+}
+
+interface Puzzle {
+  id: string;
+  title: string;
+  description: string;
+  difficulty: number;
+  examples: Array<{ input: string; output: string }>;
+  testCases: Array<{ input: string; expectedOutput: string; isHidden: boolean }>;
+  timeLimitSeconds: number;
+  p50RuntimeMs: number;
+}
+
+interface QueueJoinEvent {
+  userId: string;
+}
+
+interface BattleSubmitEvent {
+  roomId: string;
+  code: string;
+  languageId: number;
+}
+
+interface BattleForfeitEvent {
+  roomId: string;
+}
+
+interface MatchFoundEvent {
+  roomId: string;
+  opponentName: string;
+  puzzle: Puzzle;
+  timeLimitSeconds: number;
+}
+
+interface BattleDamageEvent {
+  attackerName: string;
+  damage: number;
+  hp1: number;
+  hp2: number;
+}
+
+interface BattleEndEvent {
+  winnerId: string;
+  winnerName: string;
+  finalHp1: number;
+  finalHp2: number;
+  eloChange: number;
+}
 
 export class MatchmakingService {
   private io: Server;
@@ -21,6 +84,11 @@ export class MatchmakingService {
   constructor(io: Server, redis: RedisClientType) {
     this.io = io;
     this.redis = redis;
+  }
+
+  // Get queue size
+  getQueueSize(): number {
+    return this.queue.length;
   }
 
   // Add user to queue
@@ -95,29 +163,20 @@ export class MatchmakingService {
     const player1Name = await this.getUserName(player1Id);
     const player2Name = await this.getUserName(player2Id);
 
-    // Move both sockets into room
-    const player1Socket = await this.getUserSocket(player1Id);
-    const player2Socket = await this.getUserSocket(player2Id);
+    // Emit match found events (socket lookup handled in main server)
+    this.io.emit('match:found', {
+      roomId,
+      opponentName: player2Name,
+      puzzle,
+      timeLimitSeconds: puzzle.timeLimitSeconds,
+    } as MatchFoundEvent);
 
-    if (player1Socket) {
-      player1Socket.join(roomId);
-      player1Socket.emit('match:found', {
-        roomId,
-        opponentName: player2Name,
-        puzzle,
-        timeLimitSeconds: puzzle.timeLimitSeconds,
-      } as MatchFoundEvent);
-    }
-
-    if (player2Socket) {
-      player2Socket.join(roomId);
-      player2Socket.emit('match:found', {
-        roomId,
-        opponentName: player1Name,
-        puzzle,
-        timeLimitSeconds: puzzle.timeLimitSeconds,
-      } as MatchFoundEvent);
-    }
+    this.io.emit('match:found', {
+      roomId,
+      opponentName: player1Name,
+      puzzle,
+      timeLimitSeconds: puzzle.timeLimitSeconds,
+    } as MatchFoundEvent);
 
     console.log(`Match found: ${player1Name} vs ${player2Name} in room ${roomId}`);
   }
@@ -223,16 +282,14 @@ export class MatchmakingService {
     ];
   }
 
-  // Mock user name lookup (MVP)
+  // Get user name from database
   private async getUserName(userId: string): Promise<string> {
-    // TODO: Fetch from database
-    return `User${userId.substr(0, 4)}`;
-  }
-
-  // Get user socket by ID
-  private async getUserSocket(userId: string): Promise<Socket | null> {
-    // TODO: Maintain socket-to-user mapping
-    // For MVP, we'll return null (socket lookup will be handled in main socket handler)
-    return null;
+    try {
+      const user = await UserService.getUserById(userId);
+      return user?.username || `User${userId.substr(0, 4)}`;
+    } catch (error) {
+      console.error('Error getting user name:', error);
+      return `User${userId.substr(0, 4)}`;
+    }
   }
 }

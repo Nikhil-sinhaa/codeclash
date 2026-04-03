@@ -32,7 +32,7 @@ export class AuthMiddleware {
     return jwt.sign(
       { userId, username, email },
       this.JWT_SECRET,
-      { expiresIn: this.JWT_EXPIRES_IN }
+      { expiresIn: this.JWT_EXPIRES_IN as any }
     );
   }
 
@@ -165,7 +165,7 @@ export class AuthMiddleware {
 
       // For now, all authenticated users have 'user' role
       // This can be extended to check user roles from database
-      const userRole = 'user'; // Would fetch from database in production
+      const userRole: string = 'user'; // Would fetch from database in production
       
       if (userRole !== requiredRole && userRole !== 'admin') {
         res.status(403).json({ error: 'Insufficient permissions' });
@@ -181,7 +181,7 @@ export class AuthMiddleware {
     const requests = new Map<string, { count: number; resetTime: number }>();
 
     return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
-      const userId = req.user?.id || req.ip;
+      const userId: string = req.user?.id || req.ip || 'unknown';
       const now = Date.now();
       const userRequests = requests.get(userId);
 

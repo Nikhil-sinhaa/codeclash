@@ -2,13 +2,8 @@
 
 import { loadLanguage } from "@uiw/codemirror-extensions-langs";
 import { dracula } from "@uiw/codemirror-theme-dracula";
-import dynamic from "next/dynamic";
-import { useEffect, useRef, useState } from "react";
-
-// Dynamically import CodeMirror with no SSR
-const CodeMirrorNoSSR = dynamic(() => import("@uiw/react-codemirror"), {
-  ssr: false,
-});
+import { useEffect, useState } from "react";
+import CodeMirror from "@uiw/react-codemirror";
 
 interface CodeEditorProps {
   value: string;
@@ -52,13 +47,13 @@ export default function CodeEditor({
 
   return (
     <div className="w-full h-full">
-      <CodeMirrorNoSSR
+      <CodeMirror
         value={value}
         onChange={onChange}
         theme={theme === "dracula" ? dracula : undefined}
         extensions={[
-          loadLanguage(language as any),
-        ]}
+          ...(loadLanguage(language as any) ? [loadLanguage(language as any)!] : []),
+        ].filter(Boolean)}
         height={height}
         editable={!readOnly}
         placeholder={placeholder}

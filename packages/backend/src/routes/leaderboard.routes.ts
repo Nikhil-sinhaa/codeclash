@@ -1,11 +1,11 @@
-import { Router } from 'express';
+import { Router, Response } from 'express';
 import { LeaderboardService } from '../services/leaderboard.service';
 import { SeasonService } from '../services/season.service';
 import { UserService } from '../services/user.service';
 import { redisService } from '../services/redis.service';
 import { LeaderboardQuery } from '@code-clash/shared-types';
 
-const router = Router();
+const router: Router = Router();
 
 // Initialize services
 const userService = new UserService();

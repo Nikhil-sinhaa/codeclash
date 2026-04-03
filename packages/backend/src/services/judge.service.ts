@@ -196,7 +196,7 @@ export class JudgeService {
         'delattr\\(',
         'callable\\(',
         'isinstance\\(',
-        'issubclass\\('',
+        'issubclass\\(',
         'iter\\(',
         'next\\(',
         'reload\\(',

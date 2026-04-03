@@ -1,4 +1,3 @@
-import { v4 as uuidv4 } from 'uuid';
 import { 
   QueueEntry, 
   MatchmakingRequest, 
@@ -194,6 +193,7 @@ export class MatchmakingService {
       }
 
       // Create battle room
+      const { v4: uuidv4 } = await import('uuid');
       const roomId = uuidv4();
       const battleRoom: BattleRoom = {
         id: roomId,

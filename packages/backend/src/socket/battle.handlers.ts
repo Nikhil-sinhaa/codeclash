@@ -10,7 +10,7 @@ import {
 } from '@code-clash/shared-types';
 import { battleRoomService } from '../services/battle-room.service';
 import { SpellService } from '../services/spell.service';
-import { redisService } from './redis.service';
+import { redisService } from '../services/redis.service';
 import { userService } from '../services/user.service';
 
 export class BattleHandlers {
@@ -222,53 +222,54 @@ export class BattleHandlers {
 
   // Setup Redis subscriptions for battle events
   private setupRedisSubscriptions(): void {
-    // Battle start events
-    redisService.subscribe('battle:*:start', async (data: any) => {
-      const roomId = this.extractRoomIdFromChannel('battle:*:start', data.channel);
-      if (roomId) {
-        this.io.to(`battle:${roomId}`).emit('battle:start', data);
+    // All battle:*:X events use psubscribe (pattern subscribe) because ioredis
+    // subscribe() only matches exact channel names, not wildcards.
+
+    // Battle start
+    redisService.psubscribe('battle:*:start', (_channel, data) => {
+      const roomId = this.extractRoomId(_channel, 'start');
+      if (roomId) this.io.to(`battle:${roomId}`).emit('battle:start', data);
+    });
+
+    // Battle countdown
+    redisService.psubscribe('battle:*:countdown', (_channel, data) => {
+      const roomId = this.extractRoomId(_channel, 'countdown');
+      if (roomId) this.io.to(`battle:${roomId}`).emit('battle:countdown', data);
+    });
+
+    // Battle damage
+    redisService.psubscribe('battle:*:damage', (_channel, data) => {
+      const roomId = this.extractRoomId(_channel, 'damage');
+      if (roomId) this.io.to(`battle:${roomId}`).emit('battle:damage', data);
+    });
+
+    // Submission failed — only emit to the submitter's own socket
+    redisService.psubscribe('battle:*:submission_failed', (_channel, data) => {
+      const roomId = this.extractRoomId(_channel, 'submission_failed');
+      if (roomId && data.userId) {
+        const socket = this.findSocketByUserId(data.userId);
+        if (socket) socket.emit('battle:submission_failed', data);
       }
     });
 
-    // Battle countdown events
-    redisService.subscribe('battle:*:countdown', async (data: any) => {
-      const roomId = this.extractRoomIdFromChannel('battle:*:countdown', data.channel);
-      if (roomId) {
-        this.io.to(`battle:${roomId}`).emit('battle:countdown', data);
-      }
+    // Spell used
+    redisService.psubscribe('battle:*:spell_used', (_channel, data) => {
+      const roomId = this.extractRoomId(_channel, 'spell_used');
+      if (roomId) this.io.to(`battle:${roomId}`).emit('battle:spell_used', data);
     });
 
-    // Battle damage events
-    redisService.subscribe('battle:*:damage', async (data: any) => {
-      const roomId = this.extractRoomIdFromChannel('battle:*:damage', data.channel);
-      if (roomId) {
-        this.io.to(`battle:${roomId}`).emit('battle:damage', data);
-      }
+    // Time warning
+    redisService.psubscribe('battle:*:time_warning', (_channel, data) => {
+      const roomId = this.extractRoomId(_channel, 'time_warning');
+      if (roomId) this.io.to(`battle:${roomId}`).emit('battle:time_warning', data);
     });
 
-    // Battle spell used events
-    redisService.subscribe('battle:*:spell_used', async (data: any) => {
-      const roomId = this.extractRoomIdFromChannel('battle:*:spell_used', data.channel);
-      if (roomId) {
-        this.io.to(`battle:${roomId}`).emit('battle:spell_used', data);
-      }
-    });
-
-    // Battle time warning events
-    redisService.subscribe('battle:*:time_warning', async (data: any) => {
-      const roomId = this.extractRoomIdFromChannel('battle:*:time_warning', data.channel);
-      if (roomId) {
-        this.io.to(`battle:${roomId}`).emit('battle:time_warning', data);
-      }
-    });
-
-    // Battle end events
-    redisService.subscribe('battle:*:end', async (data: BattleStats) => {
-      const roomId = this.extractRoomIdFromChannel('battle:*:end', data.channel);
+    // Battle end
+    redisService.psubscribe('battle:*:end', async (_channel, data: BattleStats) => {
+      const roomId = this.extractRoomId(_channel, 'end');
       if (roomId) {
         this.io.to(`battle:${roomId}`).emit('battle:end', data);
-        
-        // Remove users from battle room
+        // Remove users from socket room
         const participants = await redisService.getBattleParticipants(roomId);
         participants.forEach(participant => {
           this.io.sockets.sockets.forEach(socket => {
@@ -280,43 +281,36 @@ export class BattleHandlers {
       }
     });
 
-    // Battle reconnection events
-    redisService.subscribe('battle:*:reconnecting', async (data: any) => {
-      const roomId = this.extractRoomIdFromChannel('battle:*:reconnecting', data.channel);
-      if (roomId) {
-        this.io.to(`battle:${roomId}`).emit('battle:reconnecting', data);
-      }
+    // Reconnecting
+    redisService.psubscribe('battle:*:reconnecting', (_channel, data) => {
+      const roomId = this.extractRoomId(_channel, 'reconnecting');
+      if (roomId) this.io.to(`battle:${roomId}`).emit('battle:reconnecting', data);
     });
 
-    // Battle opponent reconnected events
-    redisService.subscribe('battle:*:opponent_reconnected', async (data: any) => {
-      const roomId = this.extractRoomIdFromChannel('battle:*:opponent_reconnected', data.channel);
-      if (roomId) {
-        this.io.to(`battle:${roomId}`).emit('battle:opponent_reconnected', data);
-      }
+    // Opponent reconnected
+    redisService.psubscribe('battle:*:opponent_reconnected', (_channel, data) => {
+      const roomId = this.extractRoomId(_channel, 'opponent_reconnected');
+      if (roomId) this.io.to(`battle:${roomId}`).emit('battle:opponent_reconnected', data);
     });
 
-    // Battle opponent progress events
-    redisService.subscribe('battle:*:opponent_progress', async (data: any) => {
-      const roomId = this.extractRoomIdFromChannel('battle:*:opponent_progress', data.channel);
-      if (roomId) {
-        this.io.to(`battle:${roomId}`).emit('battle:opponent_progress', data);
-      }
+    // Opponent progress
+    redisService.psubscribe('battle:*:opponent_progress', (_channel, data) => {
+      const roomId = this.extractRoomId(_channel, 'opponent_progress');
+      if (roomId) this.io.to(`battle:${roomId}`).emit('battle:opponent_progress', data);
     });
 
-    // Battle state update events
-    redisService.subscribe('battle:*:state_update', async (data: BattleStateData) => {
-      const roomId = this.extractRoomIdFromChannel('battle:*:state_update', data.channel);
-      if (roomId) {
-        this.io.to(`battle:${roomId}`).emit('battle:state_update', data);
-      }
+    // State update
+    redisService.psubscribe('battle:*:state_update', (_channel, data: BattleStateData) => {
+      const roomId = this.extractRoomId(_channel, 'state_update');
+      if (roomId) this.io.to(`battle:${roomId}`).emit('battle:state_update', data);
     });
 
-    // Match found events (from matchmaking)
-    redisService.subscribe('match_found:*', async (data: any) => {
-      const userId = this.extractUserIdFromChannel('match_found:*', data.channel);
+    // Match found — direct to the matched user's socket
+    redisService.psubscribe('match_found:*', (_channel, data) => {
+      // channel format: match_found:<userId>
+      const parts = _channel.split(':');
+      const userId = parts.slice(1).join(':');
       if (userId) {
-        // Find the socket for this user
         const socket = this.findSocketByUserId(userId);
         if (socket) {
           socket.emit('match:found', data);
@@ -326,14 +320,22 @@ export class BattleHandlers {
     });
   }
 
-  // Helper method to extract room ID from channel pattern
+  // Helper: extract room ID from a concrete channel string like 'battle:<roomId>:<suffix>'
+  private extractRoomId(channel: string, suffix: string): string | null {
+    // channel = 'battle:<roomId>:<suffix>'
+    const prefix = 'battle:';
+    const postfix = `:${suffix}`;
+    if (!channel.startsWith(prefix) || !channel.endsWith(postfix)) return null;
+    return channel.slice(prefix.length, channel.length - postfix.length) || null;
+  }
+
+  // Legacy helpers kept for compatibility
   private extractRoomIdFromChannel(pattern: string, channel: string): string | null {
     const regex = new RegExp(pattern.replace('*', '([^:]+)'));
     const match = channel.match(regex);
     return match ? match[1] : null;
   }
 
-  // Helper method to extract user ID from channel pattern
   private extractUserIdFromChannel(pattern: string, channel: string): string | null {
     const regex = new RegExp(pattern.replace('*', '(.+)'));
     const match = channel.match(regex);

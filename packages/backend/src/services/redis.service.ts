@@ -1,8 +1,8 @@
 import Redis from 'ioredis';
-import { QueueEntry, BattleRoom, BattleParticipant, BattleStateData, REDIS_KEYS, MATCHMAKING_CONFIG } from '@code-clash/shared-types';
+import { QueueEntry, BattleRoom, BattleParticipant, BattleStateData, BattleState, REDIS_KEYS, MATCHMAKING_CONFIG } from '@code-clash/shared-types';
 
 export class RedisService {
-  private client: Redis;
+  public client: Redis;
   private subscriber: Redis;
 
   constructor() {
@@ -17,6 +17,7 @@ export class RedisService {
       host: process.env.REDIS_HOST || 'localhost',
       port: parseInt(process.env.REDIS_PORT || '6379'),
     });
+    this.subscriber.setMaxListeners(100);
 
     this.client.on('error', (err) => {
       console.error('Redis Client Error:', err);
@@ -393,15 +394,6 @@ export class RedisService {
     return this.client.zscore(key, member);
   }
 
-  // Additional Redis operations for rate limiting
-  async incr(key: string): Promise<number> {
-    return this.client.incr(key);
-  }
-
-  async ttl(key: string): Promise<number> {
-    return this.client.ttl(key);
-  }
-
   async keys(pattern: string): Promise<string[]> {
     return this.client.keys(pattern);
   }
@@ -409,10 +401,6 @@ export class RedisService {
   // Additional sorted set operations for rate limiting
   async zremrangebyscore(key: string, min: number, max: number): Promise<number> {
     return this.client.zremrangebyscore(key, min, max);
-  }
-
-  async zrange(key: string, start: number, stop: string, options?: 'WITHSCORES'): Promise<string[]> {
-    return this.client.zrange(key, start, stop, options);
   }
 }
 

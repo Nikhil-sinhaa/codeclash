@@ -11,7 +11,6 @@ import {
 import { redisService } from './redis.service';
 import { judgeService } from './judge.service';
 import { SpellUnlockService } from './spell-unlock.service';
-import { v4 as uuidv4 } from 'uuid';
 
 export class BattleRoomService {
   private battleTimers = new Map<string, NodeJS.Timeout>();
@@ -199,44 +198,55 @@ export class BattleRoomService {
       // Calculate damage
       const damage = await this.calculateDamage(judgeResult, battleState, userId);
 
-      // Apply damage to opponent
-      const opponent = battleState.player1.userId === opponentId ? battleState.player1 : battleState.player2;
-      const oldHp = opponent.hp;
-      opponent.hp = Math.max(0, opponent.hp - damage);
-      
-      await redisService.updateParticipant(roomId, opponentId, opponent);
-
-      // Create damage log
-      const damageLog: DamageLog = {
-        id: uuidv4(),
-        sourcePlayer: userId,
-        targetPlayer: opponentId,
-        damage,
-        type: 'puzzle',
-        timestamp: new Date(),
-        details: judgeResult,
-      };
-
-      // Store damage log (in a real implementation, this would go to a database)
-      await this.storeDamageLog(roomId, damageLog);
-
-      // Notify players about damage — include targetPlayer so the frontend knows which HP bar to update
-      await redisService.publish(`battle:${roomId}:damage`, {
-        sourcePlayer: userId,
-        targetPlayer: opponentId,
-        damage,
-        targetHP: opponent.hp,
-        attackAnimation: damage > 40 ? 'critical' : damage > 20 ? 'normal' : 'light',
-      });
-
-      // Check for battle end
-      if (opponent.hp <= 0) {
-        await this.endBattle(roomId, userId);
-      } else {
-        // Resume battle
+      if (damage === 0) {
+        // No tests passed — notify submitter only, no HP change, no attack animation
+        await redisService.publish(`battle:${roomId}:submission_failed`, {
+          userId,
+          passed: judgeResult.passed || 0,
+          total: judgeResult.total || 0,
+          error: judgeResult.error ?? null,
+        });
+        // Resume battle without HP change
         await redisService.updateBattleRoom(roomId, { state: 'ACTIVE' });
         battleState.timeRemaining = battleState.room.timeLimit - (Date.now() - battleState.room.startedAt!.getTime());
         await redisService.updateBattleState(roomId, battleState);
+      } else {
+        // Tests passed — apply damage and broadcast to both players
+        const opponent = battleState.player1.userId === opponentId ? battleState.player1 : battleState.player2;
+        opponent.hp = Math.max(0, opponent.hp - damage);
+        await redisService.updateParticipant(roomId, opponentId, opponent);
+
+        // Store damage log
+        const { v4: uuidv4 } = await import('uuid');
+        const damageLog: DamageLog = {
+          id: uuidv4(),
+          sourcePlayer: userId,
+          targetPlayer: opponentId,
+          damage,
+          type: 'puzzle',
+          timestamp: new Date(),
+          details: judgeResult,
+        };
+        await this.storeDamageLog(roomId, damageLog);
+
+        // Broadcast damage to both players so both HP bars update
+        await redisService.publish(`battle:${roomId}:damage`, {
+          sourcePlayer: userId,
+          targetPlayer: opponentId,
+          damage,
+          targetHP: opponent.hp,
+          attackAnimation: damage > 40 ? 'critical' : damage > 20 ? 'normal' : 'light',
+        });
+
+        // Check for battle end
+        if (opponent.hp <= 0) {
+          await this.endBattle(roomId, userId);
+        } else {
+          // Resume battle
+          await redisService.updateBattleRoom(roomId, { state: 'ACTIVE' });
+          battleState.timeRemaining = battleState.room.timeLimit - (Date.now() - battleState.room.startedAt!.getTime());
+          await redisService.updateBattleState(roomId, battleState);
+        }
       }
 
       console.log(`Submission processed in room ${roomId}: ${userId} dealt ${damage} damage to ${opponentId}`);
@@ -357,9 +367,18 @@ export class BattleRoomService {
       this.battleTimers.delete(roomId);
       this.countdownTimers.delete(roomId);
 
-      // Determine winner if not specified
+      // Determine winner if not specified (time expired)
       if (!winnerId) {
-        winnerId = battleState.player1.hp > battleState.player2.hp ? battleState.player1.userId : battleState.player2.userId;
+        const p1 = battleState.player1;
+        const p2 = battleState.player2;
+        if (p1.hp > p2.hp) {
+          winnerId = p1.userId;
+        } else if (p2.hp > p1.hp) {
+          winnerId = p2.userId;
+        } else {
+          // True tie on HP — fewest submissions wins (more efficient solver)
+          winnerId = p1.submissions <= p2.submissions ? p1.userId : p2.userId;
+        }
       }
 
       const loserId = winnerId === battleState.player1.userId ? battleState.player2.userId : battleState.player1.userId;
@@ -572,17 +591,15 @@ export class BattleRoomService {
   }
 
   private async storeDamageLog(roomId: string, damageLog: DamageLog): Promise<void> {
-    // In a real implementation, this would store in a database
-    // For now, we'll store in Redis with a TTL
     const key = `battle:${roomId}:damage_logs`;
-    await redisService.client.lpush(key, JSON.stringify(damageLog));
-    await redisService.client.expire(key, 3600); // 1 hour TTL
+    await redisService.lpush(key, JSON.stringify(damageLog));
+    await redisService.expire(key, 3600); // 1 hour TTL
   }
 
   private async getDamageLogs(roomId: string): Promise<DamageLog[]> {
     const key = `battle:${roomId}:damage_logs`;
-    const logs = await redisService.client.lrange(key, 0, -1);
-    return logs.map(log => JSON.parse(log));
+    const logs = await redisService.lrange(key, 0, -1);
+    return logs.map((log: string) => JSON.parse(log));
   }
 
   private async calculateEloChange(winnerId: string, loserId: string, battleState: BattleStateData): Promise<{ winner: number; loser: number }> {

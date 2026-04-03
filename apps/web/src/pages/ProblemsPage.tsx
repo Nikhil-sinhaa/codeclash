@@ -164,19 +164,19 @@ const ProblemsPage: React.FC = () => {
           </div>
           <div className="card-dark p-4 text-center">
             <p className="text-2xl font-bold text-neon-green">
-              {problems.filter(p => p.difficulty === 'EASY').length}
+              {problems.filter(p => p.difficulty === 'easy').length}
             </p>
             <p className="text-sm text-dark-muted">Easy</p>
           </div>
           <div className="card-dark p-4 text-center">
             <p className="text-2xl font-bold text-neon-yellow">
-              {problems.filter(p => p.difficulty === 'MEDIUM').length}
+              {problems.filter(p => p.difficulty === 'medium').length}
             </p>
             <p className="text-sm text-dark-muted">Medium</p>
           </div>
           <div className="card-dark p-4 text-center">
             <p className="text-2xl font-bold text-neon-red">
-              {problems.filter(p => p.difficulty === 'HARD').length}
+              {problems.filter(p => p.difficulty === 'hard').length}
             </p>
             <p className="text-sm text-dark-muted">Hard</p>
           </div>

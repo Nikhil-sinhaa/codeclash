@@ -2,7 +2,7 @@ import { Router, Response } from 'express';
 import { authMiddleware } from '../middleware/auth.middleware';
 import { User } from '../models/user.model';
 
-const router = Router();
+const router: Router = Router();
 
 const ALL_SPELLS = [
   {

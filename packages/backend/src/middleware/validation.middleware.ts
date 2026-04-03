@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
+// @ts-ignore
 import mongoSanitize from 'mongo-sanitize';
 
 // Validation schemas using Zod
@@ -256,6 +257,7 @@ export const validateContentType = (allowedTypes: string[]) => {
 // File upload validation
 export const validateFileUpload = (maxSize: number, allowedTypes: string[]) => {
   return (req: Request, res: Response, next: NextFunction): void => {
+    // @ts-ignore
     const file = req.file;
     
     if (!file) {

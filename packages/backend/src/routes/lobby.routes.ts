@@ -13,7 +13,7 @@ import {
   PrivateRoomRequest 
 } from '@code-clash/shared-types';
 
-const router = Router();
+const router: Router = Router();
 
 // GET /api/lobby/stats - Get lobby statistics
 router.get('/stats', async (req: Request, res: Response) => {

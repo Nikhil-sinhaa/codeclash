@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react'
-import { motion } from 'framer-motion'
 import { io, Socket } from 'socket.io-client'
 import { SupportedLanguage } from '@code-clash/shared-types'
 import { useAuthStore } from '../store/authStore'

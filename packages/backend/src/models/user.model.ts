@@ -1,5 +1,4 @@
 import { Schema, model, Document } from 'mongoose';
-import { Friend, FriendRequest, OnlineStatus } from '@code-clash/shared-types';
 
 // User Document Interface with Social Features
 export interface IUser extends Document {
@@ -132,7 +131,6 @@ const UserSchema = new Schema<IUser>({
     userId: {
       type: String,
       required: true,
-      index: true,
     },
     username: {
       type: String,
@@ -151,7 +149,6 @@ const UserSchema = new Schema<IUser>({
     fromUserId: {
       type: String,
       required: true,
-      index: true,
     },
     fromUsername: {
       type: String,
@@ -235,8 +232,7 @@ const UserSchema = new Schema<IUser>({
 });
 
 // Indexes for performance
-UserSchema.index({ username: 1 });
-UserSchema.index({ email: 1 });
+// Note: username and email are unique, which automatically creates indexes
 UserSchema.index({ elo: -1 });
 UserSchema.index({ 'friends.userId': 1 });
 UserSchema.index({ 'pendingRequests.fromUserId': 1 });
@@ -263,8 +259,8 @@ UserSchema.virtual('rank').get(function() {
 // Methods for friend management
 UserSchema.methods.sendFriendRequest = function(targetUserId: string, targetUsername: string) {
   // Check if already friends or request exists
-  const isAlreadyFriend = this.friends.some(f => f.userId === targetUserId);
-  const hasPendingRequest = this.pendingRequests.some(r => r.fromUserId === targetUserId);
+  const isAlreadyFriend = this.friends.some((f: any) => f.userId === targetUserId);
+  const hasPendingRequest = this.pendingRequests.some((r: any) => r.fromUserId === targetUserId);
   
   if (isAlreadyFriend || hasPendingRequest) {
     throw new Error('Already friends or request pending');
@@ -280,7 +276,7 @@ UserSchema.methods.sendFriendRequest = function(targetUserId: string, targetUser
 };
 
 UserSchema.methods.acceptFriendRequest = function(fromUserId: string) {
-  const requestIndex = this.pendingRequests.findIndex(r => r.fromUserId === fromUserId);
+  const requestIndex = this.pendingRequests.findIndex((r: any) => r.fromUserId === fromUserId);
   if (requestIndex === -1) {
     throw new Error('Friend request not found');
   }
@@ -299,7 +295,7 @@ UserSchema.methods.acceptFriendRequest = function(fromUserId: string) {
 };
 
 UserSchema.methods.declineFriendRequest = function(fromUserId: string) {
-  const requestIndex = this.pendingRequests.findIndex(r => r.fromUserId === fromUserId);
+  const requestIndex = this.pendingRequests.findIndex((r: any) => r.fromUserId === fromUserId);
   if (requestIndex === -1) {
     throw new Error('Friend request not found');
   }
@@ -309,7 +305,7 @@ UserSchema.methods.declineFriendRequest = function(fromUserId: string) {
 };
 
 UserSchema.methods.removeFriend = function(friendUserId: string) {
-  const friendIndex = this.friends.findIndex(f => f.userId === friendUserId);
+  const friendIndex = this.friends.findIndex((f: any) => f.userId === friendUserId);
   if (friendIndex === -1) {
     throw new Error('Friend not found');
   }
@@ -323,22 +319,22 @@ UserSchema.methods.blockUser = function(userId: string) {
     this.blockedUsers.push(userId);
     
     // Remove from friends if exists
-    this.friends = this.friends.filter(f => f.userId !== userId);
+    this.friends = this.friends.filter((f: any) => f.userId !== userId);
     
     // Remove pending requests
-    this.pendingRequests = this.pendingRequests.filter(r => r.fromUserId !== userId);
+    this.pendingRequests = this.pendingRequests.filter((r: any) => r.fromUserId !== userId);
   }
   
   return this.save();
 };
 
 UserSchema.methods.unblockUser = function(userId: string) {
-  this.blockedUsers = this.blockedUsers.filter(id => id !== userId);
+  this.blockedUsers = this.blockedUsers.filter((id: string) => id !== userId);
   return this.save();
 };
 
 UserSchema.methods.isFriendWith = function(userId: string): boolean {
-  return this.friends.some(f => f.userId === userId);
+  return this.friends.some((f: any) => f.userId === userId);
 };
 
 UserSchema.methods.hasBlocked = function(userId: string): boolean {

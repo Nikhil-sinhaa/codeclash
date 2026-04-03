@@ -1,15 +1,10 @@
 "use client";
 
-import { Card } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
-import dynamic from "next/dynamic";
+import Card from "../ui/Card";
+import Badge from "../ui/Badge";
 import { useState, useEffect } from "react";
 import remarkGfm from "remark-gfm";
-
-// Dynamically import ReactMarkdown with no SSR
-const ReactMarkdownNoSSR = dynamic(() => import("react-markdown"), {
-  ssr: false,
-});
+import ReactMarkdown from "react-markdown";
 
 interface ProblemDisplayProps {
   title: string;
@@ -122,9 +117,9 @@ export default function ProblemDisplay({
       <Card className="bg-gray-900 border-gray-700">
         <div className="p-6">
           <div className="prose prose-invert max-w-none">
-            <ReactMarkdownNoSSR remarkPlugins={[remarkGfm]}>
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>
               {description}
-            </ReactMarkdownNoSSR>
+            </ReactMarkdown>
           </div>
         </div>
       </Card>

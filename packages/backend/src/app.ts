@@ -133,15 +133,29 @@ process.on('unhandledRejection', (reason, promise) => {
   gracefulShutdown();
 });
 
+import mongoose from 'mongoose';
+
 // Start server
 const PORT = process.env.PORT || 3001;
-server.listen(PORT, () => {
-  console.log(`🚀 Code-Clash server running on port ${PORT}`);
-  console.log(`📊 Environment: ${process.env.NODE_ENV || 'development'}`);
-  console.log(`🔌 Socket.io server ready`);
-  console.log(`🏆 Matchmaking service started`);
-  
-  // Start cron jobs
-  cronService.startAllJobs();
-  console.log(`⏰ Cron jobs initialized`);
-});
+
+// Connect to MongoDB before accepting requests
+const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/code-clash';
+mongoose.connect(MONGODB_URI)
+  .then(() => {
+    console.log('📦 Connected to MongoDB');
+    server.listen(PORT, () => {
+      console.log(`🚀 Code-Clash server running on port ${PORT}`);
+      console.log(`📊 Environment: ${process.env.NODE_ENV || 'development'}`);
+      console.log(`🔌 Socket.io server ready`);
+      console.log(`🏆 Matchmaking service started`);
+      
+      // Start cron jobs
+      cronService.startAllJobs();
+      console.log(`⏰ Cron jobs initialized`);
+    });
+  })
+  .catch((err) => {
+    console.error('❌ MongoDB connection error:', err);
+    process.exit(1);
+  });
+

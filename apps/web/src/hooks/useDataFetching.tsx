@@ -1,12 +1,13 @@
 import { useQuery, useMutation, useQueryClient, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { io, Socket } from 'socket.io-client';
+import { useState, useEffect } from 'react';
 
 // React Query configuration
 export const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       staleTime: 30 * 1000, // 30 seconds
-      cacheTime: 5 * 60 * 1000, // 5 minutes
+      gcTime: 5 * 60 * 1000, // 5 minutes
       retry: 3,
       refetchOnWindowFocus: false,
       refetchOnReconnect: true,
@@ -129,7 +130,7 @@ export const useBattleState = (roomId: string) => {
     });
 
     socket.on('battle:damage', (damageEvent: any) => {
-      setBattleState(prev => ({
+      setBattleState((prev: any) => ({
         ...prev,
         ...damageEvent,
       }));
@@ -159,7 +160,7 @@ export const useSubmitCode = () => {
       if (!response.ok) throw new Error('Failed to submit code');
       return response.json();
     },
-    onSuccess: (data, variables) => {
+    onSuccess: (_, variables) => {
       // Invalidate related queries
       queryClient.invalidateQueries({ queryKey: ['submissions', variables.userId] });
       queryClient.invalidateQueries({ queryKey: ['userProfile', variables.userId] });

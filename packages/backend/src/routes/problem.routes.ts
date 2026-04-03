@@ -3,7 +3,7 @@ import { authMiddleware } from '../middleware/auth.middleware';
 import { PuzzleService } from '../services/puzzle.service';
 import { User } from '../models/user.model';
 
-const router = Router();
+const router: Router = Router();
 
 // GET /api/problems — list all puzzles (requires auth)
 router.get('/', authMiddleware.authenticate, async (req: any, res: Response) => {

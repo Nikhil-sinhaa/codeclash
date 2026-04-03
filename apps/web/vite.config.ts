@@ -10,6 +10,18 @@ export default defineConfig({
         target: 'http://localhost:3001',
         changeOrigin: true
       },
+      '/auth': {
+        target: 'http://localhost:3001',
+        changeOrigin: true
+      },
+      '/leaderboard': {
+        target: 'http://localhost:3001',
+        changeOrigin: true
+      },
+      '/profile': {
+        target: 'http://localhost:3001',
+        changeOrigin: true
+      },
       '/socket.io': {
         target: 'http://localhost:3001',
         changeOrigin: true,

@@ -19,7 +19,7 @@ const SeasonRewardSchema = new Schema<SeasonReward>({
 }, { _id: false });
 
 const SeasonTopPlayerSchema = new Schema<SeasonTopPlayer>({
-  userId: { type: String, required: true, index: true },
+  userId: { type: String, required: true },
   username: { type: String, required: true },
   rank: { type: Number, required: true },
   elo: { type: Number, required: true },
